@@ -1,0 +1,42 @@
+name: Diagnostics
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  diagnostics:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install lint and test tools
+        run: python -m pip install ruff pytest
+      - name: Lint the PC-less port
+        run: ruff check eplus.py bridge tests/test_eplus_pcless.py
+      - name: Run the offline PC-less tests
+        run: pytest -q tests/test_eplus_pcless.py
+      - name: Run mock diagnostics and save the redacted report
+        run: |
+          python3 eplus.py --read-only --mock --format json > diagnostics-mock.json
+          python3 -c "import json; json.load(open('diagnostics-mock.json'))"
+      - name: Verify real mode fails without ADB
+        run: |
+          mkdir -p "$RUNNER_TEMP/emptybin"
+          if env -i PATH="$RUNNER_TEMP/emptybin" HOME="$HOME" "$(which python3)" eplus.py --read-only --format json; then
+            echo "Expected real mode to fail without ADB, but it succeeded." >&2
+            exit 1
+          fi
+      - name: Upload the redacted mock report
+        uses: actions/upload-artifact@v4
+        with:
+          name: diagnostics-mock
+          path: diagnostics-mock.json
+          retention-days: 7

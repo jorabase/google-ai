@@ -152,8 +152,10 @@ def check_skus(serial: str, skus: list[str], timeout: int = 25) -> dict:
                 done.set()
 
         try:
+            import ultra0
             session = dev.attach(pid)
-            script = session.create_script(source)
+            # Frida 17: prepend the vendored Java bridge (see ultra0.with_java_bridge).
+            script = session.create_script(ultra0.with_java_bridge(source))
             script.on("message", receive)
             script.load()
             if not done.wait(timeout):

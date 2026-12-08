@@ -29,6 +29,7 @@ import re
 import subprocess
 import sys
 
+from eplus_transport import on_device_mode
 from sku_catalog import CATALOG
 from pro_trial_stack import _open_bridge, _close_blocking_apps, period_to_months
 
@@ -278,12 +279,28 @@ def review_text(rows, account):
 
 
 def _ensure_pinned_frida() -> None:
-    """Install Frida 17.31.0 before importing frida so Windows never os.execv()s mid-pipe."""
+    """Require Frida 17.31.0 before importing frida.
+
+    On-device the installed client is never reinstalled or downgraded: the
+    phone already runs frida 17.31.0 in proot Ubuntu, and a pip reinstall
+    could replace it with a build that no longer matches the running
+    frida-server. A mismatch fails closed with a manual-fix message.
+    On a PC the previous behaviour is kept (pip-install the pin so Windows
+    never os.execv()s mid-pipe).
+    """
     try:
-        if importlib.metadata.version("frida") == FRIDA_REQUIRED:
-            return
+        installed = importlib.metadata.version("frida")
     except importlib.metadata.PackageNotFoundError:
-        pass
+        installed = ""
+    if installed == FRIDA_REQUIRED:
+        return
+    if on_device_mode():
+        raise RuntimeError(
+            "Frida client mismatch on-device: installed is "
+            f"{installed or 'not installed'}; expected {FRIDA_REQUIRED}. "
+            "The toolkit never reinstalls Frida on-device. Install the matching "
+            f"client in proot Ubuntu yourself and retry: "
+            f"python3 -m pip install frida=={FRIDA_REQUIRED}")
     if "frida" in sys.modules:
         return
     result = subprocess.run(
@@ -360,6 +377,8 @@ def run(serial, account, *, product=ULTRA, approved=None, bridge_factory=_open_b
             label = ULTRA_LABELS.get(product, "").strip()
             plan = f"Ultra {label}" if label else "Ultra"
             print(f"[X] No paid monthly {plan} offer was returned by Google Play.")
+        elif isinstance(exc, RuntimeError) and str(exc).startswith("Frida client mismatch on-device"):
+            print(f"[X] {exc}")
         elif isinstance(exc, RuntimeError) and str(exc) == "Frida 17.31.0 installation failed.":
             print("[X] Frida 17.31.0 could not be installed. Check pip/network or run: python -m pip install frida==17.31.0")
         else:

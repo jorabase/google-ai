@@ -824,10 +824,13 @@ class FridaBridge:
         return self
 
     def _load_script(self, *, catalog_only=False):
+        import ultra0
         source = FRIDA_JS.replace(DEFAULT_BILLING_MODULE, self.billing_module)
         if catalog_only:
             source = source.replace("var CATALOG_ONLY = false;", "var CATALOG_ONLY = true;", 1)
-        self.script = self.session.create_script(source)
+        # Frida 17: the Java bridge is no longer bundled in GumJS; prepend the
+        # vendored bridge so the `Java` global exists (see ultra0.with_java_bridge).
+        self.script = self.session.create_script(ultra0.with_java_bridge(source))
         self.script.on("message", self._on_message)
         self.script.load()
         self._wait("ready")

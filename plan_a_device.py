@@ -124,11 +124,19 @@ def ensure_root():
 
 
 def kill_frida_processes():
+    if on_device_mode():
+        raise RuntimeError(
+            "Refusing to kill frida processes on-device: the running "
+            "frida-server is never touched by the toolkit.")
     sh("shell", "ps -A | grep frida | awk '{print $2}' | xargs -r kill -9")
 
 
 def stop_frida_server():
     global FRIDA_PROCESS
+    if on_device_mode():
+        raise RuntimeError(
+            "Refusing to stop frida-server on-device: the running server "
+            "is never touched by the toolkit.")
     if FRIDA_PROCESS and FRIDA_PROCESS.poll() is None:
         try:
             FRIDA_PROCESS.terminate()
@@ -145,11 +153,12 @@ def stop_frida_server():
 def ensure_frida_server(port=27042):
     """Match the host Frida version and keep the server running through an ADB session.
 
-    On-device guard (Step 2 only; the full auto-kill removal is Step 3): if
-    frida-server is already listening on 127.0.0.1:<port>, return at once —
-    the running server is never touched, killed, or replaced. If it is not
-    listening, fail closed with a clear message instead of starting,
-    downloading, or replacing anything on-device.
+    On-device (Step 3): if frida-server is already listening on
+    127.0.0.1:<port>, return at once — the running server is never touched,
+    killed, or replaced. If it is not listening, fail closed with a clear
+    message instead of starting, downloading, or replacing anything
+    on-device. On a PC the previous behaviour is kept: a missing server is
+    downloaded (if needed) and started bound to 127.0.0.1, never 0.0.0.0.
     """
     global FRIDA_PROCESS
     if on_device_mode():
@@ -193,7 +202,7 @@ def ensure_frida_server(port=27042):
         sh("push", str(raw), remote, timeout=180, check=True)
         sh("shell", "chmod 755 %s" % remote, check=True)
     command = [ADB] + (["-s", SERIAL] if SERIAL else []) + [
-        "shell", "%s -l 0.0.0.0:%d" % (remote, port),
+        "shell", "%s -l 127.0.0.1:%d" % (remote, port),
     ]
     FRIDA_PROCESS = subprocess.Popen(
         command, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,

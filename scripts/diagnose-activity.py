@@ -88,7 +88,8 @@ def main():
                                 "error": str(message.get("description") or "Unknown Frida error")[:500]})
                 done.set()
         try:
-            js = session.create_script(PROBE_JS)
+            # Frida 17: prepend the vendored Java bridge (see ultra0.with_java_bridge).
+            js = session.create_script(main_cli.with_java_bridge(PROBE_JS))
             js.on("message", on_message)
             js.load()
             if not done.wait(20):

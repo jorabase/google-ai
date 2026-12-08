@@ -15,7 +15,7 @@ Requirements:
 Legacy checkout has been retired. This CLI provides diagnostics only.
 Offer metadata does not prove eligibility or subscription activation.
 """
-import argparse, base64, hashlib, hmac, json, os, re, struct, subprocess, sys, threading, time
+import argparse, base64, hashlib, hmac, json, os, re, socket, struct, subprocess, sys, threading, time
 import shlex
 from pathlib import Path
 import tempfile
@@ -99,6 +99,7 @@ OFFER = "eft-12month"                               # Historical promotional off
 MODULE_REMOTE = "/data/local/tmp/module_521.apk"
 FRIDA_REMOTE = "/data/local/tmp/frida-server"
 FRIDA_REQUIRED = "17.31.0"
+FRIDA_PORT = 27042  # frida-server listens on localhost only, on-device and on PC.
 REPORT_DIR = Path("ultra0-report")
 
 def report_filename(email: str) -> str:
@@ -271,7 +272,15 @@ def ensure_root():
 
 
 def ensure_frida_client():
-    """Pin Frida 17.31.0 for the original Java bridge-based script."""
+    """Pin Frida 17.31.0 for the original Java bridge-based script.
+
+    On-device the installed client is never reinstalled or downgraded: the
+    phone already runs frida 17.31.0 in proot Ubuntu, and a pip reinstall
+    could replace it with a build that no longer matches the running
+    frida-server. A mismatch fails closed with a manual-fix message.
+    On a PC the previous behaviour is kept (pip-install the pin and restart
+    so the matching server can be started below).
+    """
     from importlib.metadata import PackageNotFoundError, version
     try:
         installed = version("frida")
@@ -279,6 +288,12 @@ def ensure_frida_client():
         installed = "not installed"
     if installed == FRIDA_REQUIRED:
         return
+    if on_device_mode():
+        raise RuntimeError(
+            f"On-device Frida client is {installed}; expected {FRIDA_REQUIRED}. "
+            "The toolkit never reinstalls Frida on-device. Install the matching "
+            f"client in proot Ubuntu yourself and retry: "
+            f"python3 -m pip install frida=={FRIDA_REQUIRED}")
     if os.environ.get("ULTRA0_FRIDA_REPAIR_ATTEMPTED") == "1":
         raise RuntimeError(f"Host Frida is {installed}; expected {FRIDA_REQUIRED}. "
                            f"Manual fix: {sys.executable} -m pip install frida=={FRIDA_REQUIRED}")
@@ -298,9 +313,37 @@ def ensure_frida_client():
     os.execv(sys.executable, [sys.executable, *sys.argv])
 
 
+def _frida_server_reachable(port: int) -> bool:
+    """True when something answers a TCP connect on 127.0.0.1:port."""
+    try:
+        with socket.create_connection(("127.0.0.1", port), timeout=3):
+            return True
+    except OSError:
+        return False
+
+
 def ensure_frida_server():
-    """Check running Frida version; replace a mismatched build with the matching 17.31.0 build."""
+    """Reuse the running frida-server; never kill or replace it on-device.
+
+    On-device (EPLUS_ON_DEVICE=1) the phone already runs frida-server
+    17.31.0 on 127.0.0.1:27042. This only checks that it answers there and
+    leaves it untouched. If it is not listening, fail closed: the user
+    starts frida-server 17.31.0 manually on the phone (as root) and retries.
+    Nothing is downloaded, pushed, killed, or restarted on-device.
+
+    On a PC the previous behaviour is kept: a mismatched or missing server
+    on the ADB device is replaced with the matching 17.31.0 build and
+    started, because the emulator's server is disposable there.
+    """
     ensure_frida_client()
+    if on_device_mode():
+        if _frida_server_reachable(FRIDA_PORT):
+            ok(f"frida-server is reachable on 127.0.0.1:{FRIDA_PORT} (on-device; left untouched)")
+            return
+        raise RuntimeError(
+            f"frida-server is not reachable on 127.0.0.1:{FRIDA_PORT} on-device. "
+            "Start frida-server 17.31.0 manually on the phone (as root) and retry; "
+            "the toolkit never starts, kills, or replaces it on-device.")
     running = sh("shell", "pidof frida-server || true").strip()
     try:
         deployed_version = sh("shell", f"{FRIDA_REMOTE} --version 2>/dev/null", timeout=12).strip()
@@ -759,14 +802,18 @@ def build_js(plan: str = "auto", list_only: bool = True, stack: bool = False,
     if plan in ("plana", "inspect"):
         from multiline_ultra import STAGE_INSPECT, products_for_query
         js = set_products(js, products_for_query(STAGE_INSPECT))
-        return js.replace("var PLAN_A_CATALOG=false;", "var PLAN_A_CATALOG=true;", 1)
-    if plan == "pro":
-        return set_products(js, [SKUS.pro_reference_product])
-    if plan == "direct-ultra":
-        plan = "5x"
-    if plan not in SKUS.legacy_queries:
-        raise ValueError("Unsupported read-only diagnostic plan")
-    return set_products(js, SKUS.legacy_queries[plan])
+        js = js.replace("var PLAN_A_CATALOG=false;", "var PLAN_A_CATALOG=true;", 1)
+    elif plan == "pro":
+        js = set_products(js, [SKUS.pro_reference_product])
+    else:
+        if plan == "direct-ultra":
+            plan = "5x"
+        if plan not in SKUS.legacy_queries:
+            raise ValueError("Unsupported read-only diagnostic plan")
+        js = set_products(js, SKUS.legacy_queries[plan])
+    # Frida 17: prepend the Java bridge so the `Java` global exists in the
+    # loaded script (see with_java_bridge below).
+    return with_java_bridge(js)
 
 
 _PRODUCTS_DECLARATION = re.compile(r'var PRODUCTS=\[[^\]\r\n]*\];')
@@ -831,8 +878,20 @@ def verify_adb_target_pid(pid: int, serial: str) -> str:
 
 
 def get_target_frida_device(pid: int, serial: str):
-    """Map Frida to the ADB-selected Android and validate the process via ADB."""
+    """Map Frida to the selected Android and validate the process.
+
+    On-device the phone is the device: there is no USB Frida device, so the
+    already-running frida-server is reached as a remote device on
+    127.0.0.1:27042 (the pattern query_sku.py already uses). The Google One
+    PID is still verified through the local transport first.
+
+    On a PC the previous USB-enumeration mapping is kept unchanged.
+    """
     import frida
+    if on_device_mode():
+        identity = verify_adb_target_pid(pid, serial)
+        note(f"Verified Google One PID {pid} via local transport: {identity}")
+        return frida.get_device_manager().add_remote_device("127.0.0.1:%d" % FRIDA_PORT)
     candidates = [dev for dev in frida.get_device_manager().enumerate_devices()
                   if getattr(dev, "type", None) == "usb"]
     exact = [dev for dev in candidates if getattr(dev, "id", None) == serial]
@@ -1175,6 +1234,49 @@ entry = main
 ASSETS_DIR = Path(__file__).resolve().parent / "assets"
 FRIDA_JS = (ASSETS_DIR / "frida" / "billing.js").read_text(encoding="utf-8")
 MODULE_B64 = (ASSETS_DIR / "modules" / "module_521.b64").read_text(encoding="ascii").strip()
+
+# Frida 17 removed the bundled Java/ObjC/Swift bridges from GumJS (frida
+# 17.0.0 release notes): a script loaded through the Python API
+# (session.create_script) has no `Java` global and dies with
+# `ReferenceError: Java is not defined`. Only the frida-tools REPL and
+# frida-trace bundle the bridges. Both hooks below use the Java bridge, so
+# every script is loaded with the bridge prepended (see with_java_bridge).
+JAVA_BRIDGE_PATH = ASSETS_DIR / "frida" / "java-bridge.js"
+JAVA_BRIDGE_GLOBAL = "Object.defineProperty(globalThis,'Java',{value:bridge,configurable:true});"
+
+
+def _java_bridge_source() -> str:
+    """Return the frida-java-bridge source for the pinned Frida 17.31.0.
+
+    Prefers the vendored copy in assets/frida/java-bridge.js (taken from
+    frida-tools 14.13.2, the companion of frida 17.31.0, file
+    frida_tools/bridges/java.js); falls back to the copy shipped with an
+    installed frida-tools package. Fails closed if neither exists instead
+    of loading a hook that cannot see Java.
+    """
+    if JAVA_BRIDGE_PATH.is_file():
+        return JAVA_BRIDGE_PATH.read_text(encoding="utf-8")
+    try:
+        import frida_tools
+        installed = Path(frida_tools.__file__).resolve().parent / "bridges" / "java.js"
+        if installed.is_file():
+            return installed.read_text(encoding="utf-8")
+    except Exception:
+        pass
+    raise RuntimeError(
+        "frida-java-bridge is missing: assets/frida/java-bridge.js was not found "
+        "and no frida-tools bridge is installed. Frida 17 scripts need the Java "
+        "bridge; reinstall the toolkit or install frida-tools and retry.")
+
+
+def with_java_bridge(js: str) -> str:
+    """Prepend the Java bridge so the `Java` global exists in the script.
+
+    The vendored bridge defines a top-level `bridge` object; it is published
+    as the `Java` global before the hook runs. The hook source itself is
+    appended unchanged.
+    """
+    return _java_bridge_source() + "\n" + JAVA_BRIDGE_GLOBAL + "\n" + js
 
 if __name__ == "__main__":
     sys.exit(entry())

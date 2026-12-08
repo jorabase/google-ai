@@ -18,6 +18,13 @@ def _completed(argv, returncode=0, stdout="", stderr=""):
     return subprocess.CompletedProcess(argv, returncode, stdout, stderr)
 
 
+# The PATH export LocalTransport.shell() prepends to every `su -c`
+# payload. The system dirs are appended, so guest tools keep
+# precedence and only names missing from the guest PATH (cmd,
+# app_process, ...) gain a resolution.
+PATH_EXPORT = 'export PATH="$PATH:/system/bin:/system/xbin:/vendor/bin"; '
+
+
 class OnDeviceModeTests(unittest.TestCase):
     def test_env_detection(self):
         with patch.dict(os.environ, {"EPLUS_ON_DEVICE": "1"}):
@@ -112,7 +119,8 @@ class LocalTransportTests(unittest.TestCase):
             with patch.object(transport.subprocess, "run",
                               return_value=_completed([], 0, "uid=0(root)")) as run:
                 result = LocalTransport().shell("id")
-        self.assertEqual(run.call_args.args[0], ["su", "-c", "id"])
+        self.assertEqual(run.call_args.args[0],
+                         ["su", "-c", PATH_EXPORT + "id"])
         self.assertEqual(result.stdout, "uid=0(root)")
 
     def test_shell_uses_plain_su_form_without_shell_override(self):
@@ -121,7 +129,8 @@ class LocalTransportTests(unittest.TestCase):
             with patch.object(transport.subprocess, "run",
                               return_value=_completed([])) as run:
                 LocalTransport().shell("id")
-        self.assertEqual(run.call_args.args[0], ["su", "-c", "id"])
+        self.assertEqual(run.call_args.args[0],
+                         ["su", "-c", PATH_EXPORT + "id"])
         self.assertNotIn("/system/bin/sh", run.call_args.args[0][2])
 
     def test_shell_honours_local_shell_override(self):
@@ -130,8 +139,48 @@ class LocalTransportTests(unittest.TestCase):
                               return_value=_completed([])) as run:
                 LocalTransport().shell("id")
         self.assertEqual(run.call_args.args[0],
-                         ["su", "-c", "/bin/bash -c id"])
+                         ["su", "-c", "/bin/bash -c '" + PATH_EXPORT + "id'"])
         self.assertNotIn("/system/bin/sh", run.call_args.args[0][2])
+
+    def test_shell_exports_system_path_for_absolute_android_commands(self):
+        # Regression: the 2869222 UI-timeout fix switched the dump and
+        # force-stop to absolute /system/bin paths, which never set the
+        # old used_android flag — so no PATH export was emitted and the
+        # scripts' own bare sub-invocations (cmd, app_process) failed
+        # with exit 127. The export is now unconditional.
+        with patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("EPLUS_LOCAL_SHELL", None)
+            with patch.object(transport.subprocess, "run",
+                              return_value=_completed([])) as run:
+                LocalTransport().shell(
+                    "/system/bin/timeout 10 /system/bin/uiautomator "
+                    "dump /sdcard/eplus-ui-x.xml")
+        self.assertEqual(run.call_args.args[0],
+                         ["su", "-c", PATH_EXPORT +
+                          "/system/bin/timeout 10 /system/bin/uiautomator "
+                          "dump /sdcard/eplus-ui-x.xml"])
+        with patch.object(transport.subprocess, "run",
+                          return_value=_completed([])) as run:
+            LocalTransport().shell(
+                "/system/bin/timeout 10 /system/bin/am "
+                "force-stop com.android.vending")
+        self.assertEqual(run.call_args.args[0],
+                         ["su", "-c", PATH_EXPORT +
+                          "/system/bin/timeout 10 /system/bin/am "
+                          "force-stop com.android.vending"])
+
+    def test_system_path_is_appended_not_prepended(self):
+        # Guest tools keep precedence: `cp`/`id` still resolve to the
+        # guest binaries, only names missing from the guest PATH gain a
+        # resolution from /system/bin.
+        with patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("EPLUS_LOCAL_SHELL", None)
+            with patch.object(transport.subprocess, "run",
+                              return_value=_completed([])) as run:
+                LocalTransport().shell("cp a b")
+        payload = run.call_args.args[0][2]
+        self.assertTrue(payload.startswith('export PATH="$PATH:'),
+                        payload)
 
     def test_push_pull_map_to_cp(self):
         # Not under proot: the host-path guard only refuses inside proot.

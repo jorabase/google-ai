@@ -203,11 +203,35 @@ class LocalTransportShellRewriteTests(unittest.TestCase):
         self.assertEqual(argv, ["su", "-c",
                                 PATH_EXPORT + "/system/bin/dumpsys account | grep 'type=com.google'"])
 
-    def test_plain_commands_keep_exact_old_argv(self):
-        # No Android binary: no rewrite, no PATH export — the Step 5
-        # ["su", "-c", "id"] contract is unchanged.
-        self.assertEqual(self._run_shell("id"), ["su", "-c", "id"])
-        self.assertEqual(self._run_shell("cp a b"), ["su", "-c", "cp a b"])
+    def test_plain_commands_carry_path_export_too(self):
+        # The PATH export is unconditional now: the 2869222 UI-timeout
+        # fix switched the dump/force-stop to absolute /system/bin
+        # paths, which never set used_android, so no export was emitted
+        # and the scripts' bare sub-invocations (cmd, app_process)
+        # failed with exit 127. Plain commands still resolve exactly as
+        # before — the system dirs are appended, so guest tools keep
+        # precedence — but their argv now carries the export as well.
+        self.assertEqual(self._run_shell("id"),
+                         ["su", "-c", PATH_EXPORT + "id"])
+        self.assertEqual(self._run_shell("cp a b"),
+                         ["su", "-c", PATH_EXPORT + "cp a b"])
+
+    def test_absolute_android_commands_carry_path_export(self):
+        # The exact commands from the phone failure: without the
+        # export, /system/bin/am fails on `cmd` and /system/bin/uiautomator
+        # fails on `app_process`, both with exit 127.
+        argv = self._run_shell(
+            "/system/bin/timeout 10 /system/bin/uiautomator "
+            "dump /sdcard/eplus-ui-x.xml")
+        self.assertEqual(argv, ["su", "-c",
+                                PATH_EXPORT + "/system/bin/timeout 10 "
+                                "/system/bin/uiautomator dump /sdcard/eplus-ui-x.xml"])
+        argv = self._run_shell(
+            "/system/bin/timeout 10 /system/bin/am "
+            "force-stop com.android.vending")
+        self.assertEqual(argv, ["su", "-c",
+                                PATH_EXPORT + "/system/bin/timeout 10 "
+                                "/system/bin/am force-stop com.android.vending"])
 
     def test_shell_override_wraps_rewritten_command(self):
         argv = self._run_shell(

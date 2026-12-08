@@ -230,18 +230,23 @@ class LocalTransport:
         absolute ``/system/bin`` paths (:func:`android_cmd`): the proot
         guest's PATH has no /system/bin, so a bare ``am``/``uiautomator``
         fails there with exit 127 even though /system is bound into the
-        guest. When an Android binary is used, the executed shell's PATH
-        also gains /system/bin:/system/xbin:/vendor/bin, so anything the
-        rewrite misses (or an Android script's own sub-invocations) still
-        resolves. Commands without Android binaries keep their exact
-        previous argv.
+        guest. The executed shell's PATH also always gains
+        /system/bin:/system/xbin:/vendor/bin — unconditionally, not
+        only when :func:`android_cmd` reports an Android binary: the
+        absolute-path commands (``/system/bin/timeout 10
+        /system/bin/uiautomator dump ...``, ``/system/bin/timeout 10
+        /system/bin/am force-stop ...``) never set that flag, yet the
+        Android scripts they run invoke bare sub-commands (``cmd``,
+        ``app_process``) that resolve only via PATH, and without the
+        export those fail with exit 127. The system dirs are appended,
+        so guest tools (``cp``, ``id``, ...) keep precedence and only
+        names missing from the guest PATH gain a resolution.
         """
-        rewritten, used_android = android_cmd(cmd)
-        if used_android:
-            rewritten = (
-                'export PATH="$PATH:/system/bin:/system/xbin:/vendor/bin"; '
-                + rewritten
-            )
+        rewritten, _used_android = android_cmd(cmd)
+        rewritten = (
+            'export PATH="$PATH:/system/bin:/system/xbin:/vendor/bin"; '
+            + rewritten
+        )
         shell = os.environ.get("EPLUS_LOCAL_SHELL")
         if shell:
             payload = "%s -c %s" % (shlex.quote(shell), shlex.quote(rewritten))

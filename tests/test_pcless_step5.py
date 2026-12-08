@@ -202,20 +202,28 @@ class ProotPushGuardTests(unittest.TestCase):
 
 
 class ShellQuotingTests(unittest.TestCase):
+    # The PATH export LocalTransport.shell() prepends to every `su -c`
+    # payload (unconditional since the path-export fix: absolute-path
+    # Android commands never set used_android, so a conditional export
+    # left `cmd`/`app_process` unresolvable with exit 127).
+    PATH_EXPORT = 'export PATH="$PATH:/system/bin:/system/xbin:/vendor/bin"; '
+
     def test_shell_uses_plain_su_form(self):
         with mock.patch.dict(os.environ, {}, clear=False):
             os.environ.pop("EPLUS_LOCAL_SHELL", None)
             with mock.patch.object(transport.subprocess, "run",
                                    return_value=_completed([])) as run:
                 LocalTransport().shell("id")
-        self.assertEqual(run.call_args.args[0], ["su", "-c", "id"])
+        self.assertEqual(run.call_args.args[0],
+                         ["su", "-c", self.PATH_EXPORT + "id"])
 
     def test_shell_override_wraps_with_shell_binary(self):
         with mock.patch.dict(os.environ, {"EPLUS_LOCAL_SHELL": "/bin/bash"}), \
                 mock.patch.object(transport.subprocess, "run",
                                   return_value=_completed([])) as run:
             LocalTransport().shell("id")
-        self.assertEqual(run.call_args.args[0], ["su", "-c", "/bin/bash -c id"])
+        self.assertEqual(run.call_args.args[0],
+                         ["su", "-c", "/bin/bash -c '" + self.PATH_EXPORT + "id'"])
 
 
 class StageScriptTests(unittest.TestCase):

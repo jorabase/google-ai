@@ -204,6 +204,21 @@ def warn(msg):
     print(f"   ⚠️  {msg}", flush=True)
 
 
+def _force_stop(package: str) -> None:
+    """Best-effort `am force-stop`: a failed stop must not abort the scan.
+
+    `am force-stop` exits non-zero when the package is not running, or
+    when the shell (su on-device, adb on PC) reports the kill oddly.
+    Either way the launch + PID/UI check that follows is the real verdict,
+    so warn with the underlying error and continue. Account verification
+    stays strict: a genuinely unreadable account still fails afterwards.
+    """
+    try:
+        sh("shell", f"am force-stop {package}", timeout=15, check=True)
+    except RuntimeError as exc:
+        warn(f"Could not force-stop {package} ({str(exc) or 'no details'}); continuing.")
+
+
 # ---------- Device selection ----------
 def pick_device(preferred=None):
     """Select exactly one online Android device; respect an explicit --serial.
@@ -453,7 +468,7 @@ def ensure_vending(*, retry_startup: bool = False, restart: bool = False) -> boo
             # force-stopped just before launch. Only dismiss a known account dialog.
             dismiss_play_account_dialog_on_mac()
         else:
-            sh("shell", f"am force-stop {VENDING}", timeout=15, check=True)
+            _force_stop(VENDING)
     else:
         warn("Google Play Store is not running; attempting to start it...")
     for attempt in range(2 if retry_startup else 1):
@@ -771,7 +786,7 @@ def current_play_account(*, restart: bool = False) -> str:
             # The start below brings Play Store forward without killing it.
             dismiss_play_account_dialog_on_mac()
         else:
-            sh("shell", f"am force-stop {VENDING}", timeout=15, check=True)
+            _force_stop(VENDING)
         xml = ""
     else:
         xml = ui_xml()

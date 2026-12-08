@@ -20,8 +20,10 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import re
 import sys
+import traceback
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent
@@ -197,8 +199,14 @@ def run(serial: str, account: str, *, launch: bool = False,
             return 0
     except Exception as exc:  # The engine raises StateError with user-safe text.
         name = type(exc).__name__
-        detail = str(exc) if name in {"StateError", "UserAborted"} else "unexpected engine error"
-        print(f"[X] Pro trial stacking stopped: {detail}")
+        message = str(exc) or "(no message)"
+        # Never hide the real failure behind "unexpected engine error":
+        # the type + message name the failing step (e.g. a force-stop
+        # RuntimeError from the Play Store refresh). Exception text here
+        # never contains offer tokens, so printing it is safe.
+        print(f"[X] Pro trial stacking stopped: {name}: {message}")
+        if os.environ.get("EPLUS_DEBUG") == "1":
+            traceback.print_exc()
         return 1
 
 

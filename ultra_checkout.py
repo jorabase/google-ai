@@ -25,9 +25,11 @@ import hashlib
 import importlib
 import importlib.metadata
 import json
+import os
 import re
 import subprocess
 import sys
+import traceback
 
 from eplus_transport import on_device_mode
 from sku_catalog import CATALOG
@@ -382,7 +384,12 @@ def run(serial, account, *, product=ULTRA, approved=None, bridge_factory=_open_b
         elif isinstance(exc, RuntimeError) and str(exc) == "Frida 17.31.0 installation failed.":
             print("[X] Frida 17.31.0 could not be installed. Check pip/network or run: python -m pip install frida==17.31.0")
         else:
-            print("[X] Ultra offer or checkout could not be verified.")
+            # Never print raw bridge exceptions or offer tokens: the type
+            # names the failing step without leaking private text.
+            print(f"[X] Ultra offer or checkout could not be verified "
+                  f"({type(exc).__name__}).")
+            if os.environ.get("EPLUS_DEBUG") == "1":
+                traceback.print_exc()
         return 1
 
 

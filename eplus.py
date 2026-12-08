@@ -1,11 +1,16 @@
-"""ePlus PC-less CLI: read-only diagnostics for a non-rooted Android 13 phone.
+"""ePlus PC-less CLI: read-only diagnostics for Android.
 
-Runs from Termux (Wireless ADB) or Muse Cloud Linux. It only inspects the
-environment, connected devices, and the local SKU catalog; it never performs
-a checkout, never writes to the device, and never handles credentials,
-tokens, cookies, or card details. Frida is optional and modular: it is
-imported lazily only when its status is queried, and all billing-path
-checks are unavailable without it.
+Runs from Termux (on-device, rooted) or Muse Cloud Linux. It only inspects
+the environment, connected devices, and the local SKU catalog; it never
+performs a checkout, never writes to the device, and never handles
+credentials, tokens, cookies, or card details. Frida is optional and
+modular: it is imported lazily only when its status is queried, and all
+billing-path checks are unavailable without it.
+
+On-device mode (``--on-device`` or ``EPLUS_ON_DEVICE=1``) runs on the
+phone itself: device commands go through the local transport (root shell
+via ``su -c``, ``cp`` instead of ``adb push``/``pull``, pseudo-serial
+``local``) and no adb binary is required.
 """
 
 from __future__ import annotations
@@ -22,6 +27,8 @@ import subprocess
 import sys
 from datetime import datetime, timezone
 from pathlib import Path
+
+from eplus_transport import LOCAL_SERIAL, get_transport, on_device_mode
 
 __version__ = "0.1.0"
 
@@ -196,7 +203,21 @@ def _network_reachable():
 
 
 def _detect_root_status(adb_path):
-    """Return rooted/not_rooted from `adb shell id`; unknown without a device."""
+    """Return rooted/not_rooted from `adb shell id`; unknown without a device.
+
+    On-device the local transport is used instead: the pseudo-device is
+    checked first, then root via ``su -c id``.
+    """
+    if on_device_mode():
+        transport = get_transport()
+        devices = transport.devices()
+        if LOCAL_SERIAL not in (devices.stdout or ""):
+            return "unknown"
+        result = transport.shell("id")
+        match = _UID_RE.search(result.stdout or "")
+        if not match:
+            return "unknown"
+        return "rooted" if match.group(1) == "0" else "not_rooted"
     if not adb_path:
         return "unknown"
     devices_result = run_cmd([adb_path, "devices"], timeout=10)
@@ -248,6 +269,24 @@ def frida_status():
 def detect_environment():
     """Detect the host/device environment without writing anything."""
     is_termux, is_android = _termux_android_flags()
+    if on_device_mode():
+        frida = frida_status()
+        env = {
+            "python_version": platform.python_version(),
+            "platform": sys.platform,
+            "machine": platform.machine(),
+            "is_termux": is_termux,
+            "is_android": is_android,
+            # No adb binary is used on-device; this labels the transport.
+            "adb_path": "local (on-device transport)",
+            "adb_found": True,
+            "frida_available": frida["available"],
+            "frida_version": frida["version"],
+            "network_reachable": _network_reachable(),
+            "root_status": "unknown",
+        }
+        env["root_status"] = _detect_root_status(None)
+        return env
     adb_path = find_adb()
     frida = frida_status()
     env = {
@@ -411,6 +450,13 @@ def _run_mock(args):
 
 def _run_dry_run(args):
     """Dry-run mode: print the commands that would run, run nothing."""
+    if on_device_mode():
+        print("Would use device: local (on-device transport)")
+        print("Would run: su -c 'id'")
+        print("Would run: su -c 'getprop'")
+        catalog_path = args.sku_catalog or str(CATALOG_PATH)
+        print(f"Would load SKU catalog: {catalog_path}")
+        return EXIT_OK
     adb = find_adb(args.adb_path) or "adb"
     serial = args.device or "<serial>"
     commands = [
@@ -424,8 +470,47 @@ def _run_dry_run(args):
     return EXIT_OK
 
 
+def _run_real_on_device(args):
+    """Real mode on-device: read-only diagnostics via the local transport."""
+    transport = get_transport()
+    env = detect_environment()
+    env["root_status"] = _detect_root_status(None)
+    devices_result = transport.devices()
+    devices = parse_adb_devices(devices_result.stdout or "")
+    if not devices:
+        print("No Android device detected (on-device transport).", file=sys.stderr)
+        return EXIT_MISSING
+    serial = args.device or devices[0]["serial"]
+    if serial != LOCAL_SERIAL:
+        print(f"On-device mode: only the local device ({LOCAL_SERIAL}) is available.",
+              file=sys.stderr)
+        return EXIT_MISSING
+    prop_count = 0
+    props_result = transport.shell("getprop")
+    if props_result is not None:
+        prop_count = len(parse_device_props(props_result.stdout or ""))
+    catalog = load_sku_catalog(args.sku_catalog)
+    # Read-only diagnostics only: no live offer query is performed here.
+    offers = []
+    report = build_report(env, devices, offers, "real")
+    _post_bridge(report, args)
+    _print_report(report, args.format)
+    if args.format == "text":
+        catalog_products = 0
+        pro_trials = catalog.get("pro_trials") if isinstance(catalog, dict) else None
+        if isinstance(pro_trials, dict) and isinstance(
+            pro_trials.get("products"), list
+        ):
+            catalog_products = len(pro_trials["products"])
+        print(f"SKU catalog products: {catalog_products}")
+        print(f"Device properties read: {prop_count}")
+    return EXIT_OK
+
+
 def _run_real(args):
     """Real mode: read-only adb diagnostics, then print the report."""
+    if on_device_mode():
+        return _run_real_on_device(args)
     adb = find_adb(args.adb_path)
     if not adb:
         print("adb not found. Install Android platform tools first:", file=sys.stderr)
@@ -480,13 +565,19 @@ def _build_parser():
     """Build the argument parser for the CLI."""
     parser = argparse.ArgumentParser(
         prog="eplus",
-        description="Read-only ePlus diagnostics for a non-rooted Android 13 phone.",
+        description="Read-only ePlus diagnostics for Android (PC via ADB, or on-device with --on-device).",
     )
     parser.add_argument(
         "--read-only",
         action="store_true",
         default=True,
         help="Safe read-only mode (default; always on).",
+    )
+    parser.add_argument(
+        "--on-device",
+        action="store_true",
+        help="Run on the phone itself: use the local transport (root shell, "
+             "pseudo-serial 'local') instead of ADB. Same as EPLUS_ON_DEVICE=1.",
     )
     parser.add_argument(
         "--dry-run",
@@ -541,6 +632,10 @@ def _build_parser():
 def main(argv=None):
     """Entry point: parse arguments and run the requested mode."""
     args = _build_parser().parse_args(argv)
+    if args.on_device:
+        # The flag selects on-device mode for this process (and everything
+        # it calls), exactly like setting EPLUS_ON_DEVICE=1.
+        os.environ["EPLUS_ON_DEVICE"] = "1"
     try:
         if args.mock:
             return _run_mock(args)

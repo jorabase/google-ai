@@ -32,7 +32,7 @@ import sys
 from sku_catalog import CATALOG
 from pro_trial_stack import _open_bridge, _close_blocking_apps, period_to_months
 
-FRIDA_REQUIRED = "16.5.9"
+FRIDA_REQUIRED = "17.31.0"
 
 ULTRA = CATALOG.plan_a_ultra
 ULTRA_LABELS = {sku: label for label, sku in CATALOG.ultra_monthly_products.items()}
@@ -278,7 +278,7 @@ def review_text(rows, account):
 
 
 def _ensure_pinned_frida() -> None:
-    """Install Frida 16.5.9 before importing frida so Windows never os.execv()s mid-pipe."""
+    """Install Frida 17.31.0 before importing frida so Windows never os.execv()s mid-pipe."""
     try:
         if importlib.metadata.version("frida") == FRIDA_REQUIRED:
             return
@@ -297,7 +297,7 @@ def _ensure_pinned_frida() -> None:
     except importlib.metadata.PackageNotFoundError:
         installed = ""
     if result.returncode or installed != FRIDA_REQUIRED:
-        raise RuntimeError("Frida 16.5.9 installation failed.")
+        raise RuntimeError("Frida 17.31.0 installation failed.")
 
 
 def run(serial, account, *, product=ULTRA, approved=None, bridge_factory=_open_bridge, prepare=None):
@@ -360,8 +360,8 @@ def run(serial, account, *, product=ULTRA, approved=None, bridge_factory=_open_b
             label = ULTRA_LABELS.get(product, "").strip()
             plan = f"Ultra {label}" if label else "Ultra"
             print(f"[X] No paid monthly {plan} offer was returned by Google Play.")
-        elif isinstance(exc, RuntimeError) and str(exc) == "Frida 16.5.9 installation failed.":
-            print("[X] Frida 16.5.9 could not be installed. Check pip/network or run: python -m pip install frida==16.5.9")
+        elif isinstance(exc, RuntimeError) and str(exc) == "Frida 17.31.0 installation failed.":
+            print("[X] Frida 17.31.0 could not be installed. Check pip/network or run: python -m pip install frida==17.31.0")
         else:
             print("[X] Ultra offer or checkout could not be verified.")
         return 1

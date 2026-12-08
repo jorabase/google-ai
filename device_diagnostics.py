@@ -16,9 +16,13 @@ import subprocess
 import sys
 
 from device_selector import online_serials, prefer_alias, same_boot_transports
+from eplus_transport import get_transport, on_device_mode
 
 
-FRIDA_REQUIRED = "16.5.9"
+FRIDA_REQUIRED = "17.31.0"
+# Frida first announced Android 16 support in 17.1.4. The Android-16 block
+# below only applies while the pinned Frida predates that release.
+FRIDA_ANDROID16_MIN = "17.1.4"
 ANDROID_16_SDK = 36
 GOOGLE_ONE = "com.google.android.apps.subscriptions.red"
 GOOGLE_PLAY = "com.android.vending"
@@ -41,7 +45,23 @@ class ConnectionStatus:
 
 
 def poll_connection() -> ConnectionStatus:
-    """Inspect existing ADB transports; do not install or connect devices."""
+    """Inspect existing ADB transports; do not install or connect devices.
+
+    On-device, the local transport reports the single pseudo-device instead
+    of requiring an adb binary.
+    """
+    if on_device_mode():
+        response = _run(None, ["devices"])
+        if response is None or response.returncode:
+            return ConnectionStatus("adb_error")
+        online = []
+        for line in response.stdout.splitlines()[1:]:
+            fields = line.split()
+            if len(fields) >= 2 and SAFE_TEXT.fullmatch(fields[0]) and fields[1] == "device":
+                online.append(fields[0])
+        if not online:
+            return ConnectionStatus("disconnected")
+        return ConnectionStatus("connected", tuple(sorted(set(online))))
     adb = locate_adb()
     if not adb:
         return ConnectionStatus("missing_adb")
@@ -105,7 +125,17 @@ def locate_adb(platform_name: str | None = None) -> str | None:
     return next((str(path) for path in paths if path.is_file()), None)
 
 
-def _run(adb: str, args: list[str]):
+def _run(adb: str | None, args: list[str]):
+    """Run an adb subcommand; on-device it goes through the local transport.
+
+    ``adb`` is ignored on-device (there is no adb binary to call); callers
+    pass None there. On a PC the behaviour is unchanged.
+    """
+    if on_device_mode():
+        try:
+            return get_transport().run(list(args))
+        except (OSError, subprocess.TimeoutExpired, ValueError):
+            return None
     try:
         return subprocess.run(
             [adb, *args], capture_output=True, text=True, errors="replace",
@@ -116,16 +146,29 @@ def _run(adb: str, args: list[str]):
 
 
 def open_google_one_listing(expected_serial: str = "") -> str:
-    """Open the official app listing on the checked device after a user click."""
-    adb = locate_adb()
-    if not adb:
-        return "missing_adb"
-    online = online_serials(adb)
-    if not online or (expected_serial and expected_serial not in online):
-        return "device_offline"
-    serial = expected_serial or prefer_alias(online)
-    if not expected_serial and not same_boot_transports(adb, serial, online):
-        return "multiple_devices"
+    """Open the official app listing on the checked device after a user click.
+
+    On-device, the adb lookup is skipped: the local transport is the only
+    device, so the expected serial must be empty or ``"local"``.
+    """
+    if on_device_mode():
+        from eplus_transport import LOCAL_SERIAL
+
+        adb = None
+        online = online_serials(adb)
+        if not online or (expected_serial and expected_serial != LOCAL_SERIAL):
+            return "device_offline"
+        serial = LOCAL_SERIAL
+    else:
+        adb = locate_adb()
+        if not adb:
+            return "missing_adb"
+        online = online_serials(adb)
+        if not online or (expected_serial and expected_serial not in online):
+            return "device_offline"
+        serial = expected_serial or prefer_alias(online)
+        if not expected_serial and not same_boot_transports(adb, serial, online):
+            return "multiple_devices"
     target = ["-s", serial, "shell"]
     play = _run(adb, [*target, "pm", "list", "packages", "-e", GOOGLE_PLAY])
     if play is None or play.returncode:
@@ -139,13 +182,33 @@ def open_google_one_listing(expected_serial: str = "") -> str:
     return "opened"
 
 
+def _version_tuple(version: str) -> tuple[int, ...]:
+    """Parse a dotted version into comparable ints; non-numeric parts are 0."""
+    parts = []
+    for piece in str(version).split("."):
+        match = re.match(r"\d+", piece)
+        parts.append(int(match.group()) if match else 0)
+    return tuple(parts)
+
+
+def frida_supports_android16(version: str = FRIDA_REQUIRED) -> bool:
+    """True when the given Frida version supports Android 16 (SDK 36+)."""
+    return _version_tuple(version) >= _version_tuple(FRIDA_ANDROID16_MIN)
+
+
 def linux_frida_compatibility_issue(adb: str, serial: str) -> str:
-    """Fail closed if the pinned Frida version cannot support Android 16."""
+    """Fail closed if the pinned Frida version cannot support Android 16.
+
+    The block is version-aware: it only applies while the pinned Frida
+    predates 17.1.4 (the first release with Android 16 support). With the
+    pin at 17.31.0, Android 16+ devices are not blocked. An unreadable SDK
+    version still fails closed.
+    """
     response = _run(adb, ["-s", serial, "shell", "getprop", "ro.build.version.sdk"])
     sdk = response.stdout.strip() if response is not None and response.returncode == 0 else ""
     if not re.fullmatch(r"[1-9][0-9]{0,2}", sdk):
         return "Could not read the Android SDK version. Check the USB connection and retry."
-    if int(sdk) >= ANDROID_16_SDK:
+    if int(sdk) >= ANDROID_16_SDK and not frida_supports_android16():
         return (
             f"Device setup blocked on Android SDK {sdk}. "
             f"The pinned Frida {FRIDA_REQUIRED} predates Android 16 support."
@@ -172,13 +235,16 @@ def inspect_connection(platform_name: str | None = None) -> ConnectionDiagnosis:
                if mac else "Install Android SDK Platform-Tools or enable MuMu ADB")
     if linux:
         install = "Install Android SDK Platform-Tools and add adb to PATH or set ADB_PATH"
-    adb = locate_adb(platform_name)
-    if not adb:
+    # On-device there is no adb binary to locate; the local transport is used.
+    on_device = on_device_mode()
+    adb = None if on_device else locate_adb(platform_name)
+    if not adb and not on_device:
         return ConnectionDiagnosis(
             "missing_adb", "ADB not found", tuple(details),
             f"{install}. Then open the rooted Android emulator/device and retry.",
         )
-    details.append("ADB: installed" if linux else f"ADB: {_clean(adb, 'installed (path hidden)')}")
+    details.append("ADB: on-device transport (local)" if on_device else
+                   ("ADB: installed" if linux else f"ADB: {_clean(adb, 'installed (path hidden)')}"))
     response = _run(adb, ["devices"])
     if response is None or response.returncode != 0:
         return ConnectionDiagnosis(
@@ -247,7 +313,7 @@ def inspect_connection(platform_name: str | None = None) -> ConnectionDiagnosis:
     if frida != FRIDA_REQUIRED:
         return ConnectionDiagnosis(
             "frida_mismatch", "Android connection found", tuple(details),
-            "The toolkit uses Frida 16.5.9. Use the platform's existing setup workflow to verify compatibility; no changes were made.",
+            "The toolkit uses Frida 17.31.0. Use the platform's existing setup workflow to verify compatibility; no changes were made.",
         )
     return ConnectionDiagnosis(
         "connected", "Basic Android connection found", tuple(details),

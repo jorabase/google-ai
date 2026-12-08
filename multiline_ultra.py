@@ -18,6 +18,11 @@ from uuid import uuid4
 
 from sku_catalog import CATALOG
 
+# On-device mode: the phone itself is the device (pseudo-serial "local");
+# there is no ADB link and no `adb forward`. The running frida-server is
+# never stopped on-device (see FridaBridge.__enter__/__exit__).
+from eplus_transport import LOCAL_SERIAL, on_device_mode
+
 STAGE_INITIAL = "initial"
 STAGE_ADD_ULTRA = "add-ultra"
 STAGE_STRIP_BASE = "strip-base"
@@ -694,6 +699,23 @@ class FridaBridge:
         self.device = device
         if self.expected_account or self.expected_device:
             return self._open_verified_device()
+        if on_device_mode():
+            # On-device: the phone is the device; no adb binary, no forward,
+            # and the already-running frida-server is never stopped.
+            device.ADB = None
+            device.SERIAL = LOCAL_SERIAL
+            device.ensure_root()
+            device.ensure_network()
+            device.ensure_vending()
+            pid = device.launch_app()
+            if not pid:
+                raise StateError("Google One did not start.")
+            device.ensure_frida_server(self.frida_port)
+            ensure_billing_module(device, self.billing_module, self.billing_module_source)
+            remote = frida.get_device_manager().add_remote_device("127.0.0.1:%d" % self.frida_port)
+            self.session = remote.attach(pid)
+            self._load_script()
+            return self
         device.ADB = device.find_adb()
         device.pick_device()
         device.ensure_root()
@@ -716,12 +738,54 @@ class FridaBridge:
             raise
 
     def _open_verified_device(self):
+        import frida
         import ultra0
         from device_diagnostics import locate_adb
         from device_selector import online_serials
 
         if not PLAY_ACCOUNT.fullmatch(self.expected_account) or not ADB_SERIAL.fullmatch(self.expected_device):
             raise StateError("A selected Google Play account and Android device are required.")
+        if on_device_mode():
+            # On-device: the expected device must be the local pseudo-device.
+            # No adb lookup, no `adb forward`; connect straight to the
+            # frida-server already listening on 127.0.0.1:27042. The USB-only
+            # Frida discovery in ultra0.get_target_frida_device() is Step 3
+            # work and is not used here; the PID is still verified through
+            # the local transport.
+            if self.expected_device != LOCAL_SERIAL:
+                print("EPLUS_ISSUE:checkout_device_mismatch", flush=True)
+                raise StateError("The selected Android device is no longer connected.")
+            ultra0.ADB = self.device.ADB = None
+            ultra0.SERIAL = self.device.SERIAL = LOCAL_SERIAL
+            ultra0.ensure_root()
+            print("Checking the active Google Play account.", flush=True)
+            try:
+                active = ultra0.current_play_account(restart=True)
+            except ultra0.UICaptureError:
+                print("EPLUS_ISSUE:ui_capture_failed", flush=True)
+                raise StateError("Could not read the active Google Play account.") from None
+            if not active:
+                print("EPLUS_ISSUE:account_unverified", flush=True)
+                raise StateError("Could not verify the active Google Play account.")
+            if active.casefold() != self.expected_account.casefold():
+                print("EPLUS_ISSUE:account_mismatch", flush=True)
+                raise StateError("Play Store is using a different account than the one selected.")
+            ultra0.ensure_frida_server()
+            ultra0.ensure_module_apk(self.billing_module_source, self.billing_module)
+            pid = ultra0.launch_app()
+            if not pid:
+                print("EPLUS_ISSUE:app_not_started", flush=True)
+                raise StateError("Google One did not start.")
+            identity = ultra0.verify_adb_target_pid(pid, LOCAL_SERIAL)
+            print("Verified Google One PID %d via local transport: %s" % (pid, identity), flush=True)
+            remote = frida.get_device_manager().add_remote_device("127.0.0.1:%d" % self.frida_port)
+            self.session = remote.attach(pid)
+            try:
+                self._load_script()
+            except Exception:
+                self.__exit__(None, None, None)
+                raise
+            return self
         adb = locate_adb()
         if not adb:
             print("EPLUS_ISSUE:adb_missing", flush=True)
@@ -803,7 +867,9 @@ class FridaBridge:
                 self.session.detach()
             except Exception:
                 pass
-        if self.device and not self.expected_device:
+        # On-device the running frida-server is never stopped; the session
+        # detach above is the only teardown.
+        if self.device and not self.expected_device and not on_device_mode():
             try:
                 self.device.stop_frida_server()
             except Exception:

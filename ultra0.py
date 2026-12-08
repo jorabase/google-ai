@@ -26,6 +26,11 @@ from xml.etree import ElementTree
 # catalog raises at import time so no query or checkout can start.
 from sku_catalog import CATALOG as SKUS
 
+# Device transport: AdbTransport on a PC host, LocalTransport (root shell +
+# cp, pseudo-serial "local") when EPLUS_ON_DEVICE=1. All device calls in
+# this module go through it; see eplus_transport.py.
+from eplus_transport import LOCAL_SERIAL, get_transport, on_device_mode
+
 # Standalone launches may use a Windows legacy console code page that cannot
 # encode status symbols. Preserve the console's encoding, but escape unsupported
 # characters rather than aborting ADB/device checks with UnicodeEncodeError.
@@ -93,7 +98,7 @@ PRODUCT = "g1.play.20tb"                            # Ultra 5x / 20TB
 OFFER = "eft-12month"                               # Historical promotional offer ID
 MODULE_REMOTE = "/data/local/tmp/module_521.apk"
 FRIDA_REMOTE = "/data/local/tmp/frida-server"
-FRIDA_REQUIRED = "16.5.9"
+FRIDA_REQUIRED = "17.31.0"
 REPORT_DIR = Path("ultra0-report")
 
 def report_filename(email: str) -> str:
@@ -123,8 +128,11 @@ ADB_CANDIDATES = [
 ]
 
 
-# ---------- ADB helpers ----------
-def find_adb() -> str:
+# ---------- Device helpers (routed through the transport) ----------
+def find_adb() -> str | None:
+    """Return the adb binary, or None in on-device mode (no adb is used)."""
+    if on_device_mode():
+        return None
     for c in ADB_CANDIDATES:
         if not c:
             continue
@@ -142,12 +150,28 @@ SERIAL = None
 
 
 def sh(*args, timeout=60, check=False, binary=False, include_stderr=False):
-    cmd = [ADB] + (["-s", SERIAL] if SERIAL else []) + list(args)
-    p = subprocess.run(cmd, capture_output=True, timeout=timeout)
-    if check and p.returncode != 0:
-        raise RuntimeError(p.stderr.decode("utf-8", "ignore")[:300])
-    output = p.stdout + b"\n" + p.stderr if include_stderr else p.stdout
-    return output if binary else output.decode("utf-8", "ignore").strip()
+    """Run a device command through the transport and return its stdout.
+
+    ``shell <cmd>`` goes through ``transport.shell()``; ``push``/``pull``
+    through the transport's file copy; every other adb subcommand is passed
+    (with the ``-s <serial>`` prefix, when a serial is set) to
+    ``transport.run()``. PC behaviour is unchanged; on-device the same calls
+    run as root via ``su -c`` / ``cp`` with the pseudo-serial ``local``.
+    """
+    transport = get_transport(ADB, SERIAL)
+    if args and args[0] == "shell":
+        result = transport.shell(" ".join(args[1:]), timeout=timeout)
+    elif args and args[0] == "push":
+        result = transport.push(args[1], args[2], timeout=timeout)
+    elif args and args[0] == "pull":
+        result = transport.pull(args[1], args[2], timeout=timeout)
+    else:
+        argv = ((["-s", SERIAL] if SERIAL else []) + list(args))
+        result = transport.run(argv, timeout=timeout)
+    if check and result.returncode != 0:
+        raise RuntimeError((result.stderr or "")[:300])
+    output = (result.stdout or "") + "\n" + (result.stderr or "") if include_stderr else (result.stdout or "")
+    return output.encode("utf-8", "ignore") if binary else output.strip()
 
 
 def note(msg):
@@ -168,8 +192,18 @@ def warn(msg):
 
 # ---------- Device selection ----------
 def pick_device(preferred=None):
-    """Select exactly one online Android device; respect an explicit --serial."""
+    """Select exactly one online Android device; respect an explicit --serial.
+
+    On-device the phone itself is the only device: the pseudo-serial
+    ``local`` is selected and no ADB probing happens.
+    """
     global SERIAL
+    if on_device_mode():
+        if preferred and preferred != LOCAL_SERIAL:
+            sys.exit(f"❌ On-device mode: only the local device ({LOCAL_SERIAL}) is available, not {preferred}.")
+        SERIAL = LOCAL_SERIAL
+        ok(f"Connected Android device: {SERIAL} (on-device, no ADB)")
+        return
     out = sh("devices")
     lines = [l for l in out.splitlines()[1:] if "\tdevice" in l]
     if not lines:
@@ -211,26 +245,33 @@ def ensure_root():
 
     uid = _id()
     if "uid=0" not in uid:
-        # Some emulators support adb root without needing su.
-        try:
-            sh("root", timeout=20)
-            time.sleep(2)
-            uid = _id()
-            if "uid=0" in uid:
-                note("Successfully enabled adb root")
-        except Exception:
-            pass
-    if "uid=0" not in uid:
-        try:
-            uid = sh("shell", "su -c id", timeout=15)
-        except Exception:
-            uid = ""
+        if on_device_mode():
+            # No `adb root` on-device: go straight to `su -c id`.
+            try:
+                uid = sh("shell", "su -c id", timeout=15)
+            except Exception:
+                uid = ""
+        else:
+            # Some emulators support adb root without needing su.
+            try:
+                sh("root", timeout=20)
+                time.sleep(2)
+                uid = _id()
+                if "uid=0" in uid:
+                    note("Successfully enabled adb root")
+            except Exception:
+                pass
+            if "uid=0" not in uid:
+                try:
+                    uid = sh("shell", "su -c id", timeout=15)
+                except Exception:
+                    uid = ""
     if "uid=0" not in uid:
         sys.exit("❌ Root is unavailable. Enable root in MuMu settings and restart, or run adb root manually.")
 
 
 def ensure_frida_client():
-    """Pin Frida 16 for the original Java bridge-based script."""
+    """Pin Frida 17.31.0 for the original Java bridge-based script."""
     from importlib.metadata import PackageNotFoundError, version
     try:
         installed = version("frida")
@@ -258,7 +299,7 @@ def ensure_frida_client():
 
 
 def ensure_frida_server():
-    """Check running Frida version; replace 17.x with the matching 16.5.9 build."""
+    """Check running Frida version; replace a mismatched build with the matching 17.31.0 build."""
     ensure_frida_client()
     running = sh("shell", "pidof frida-server || true").strip()
     try:
@@ -446,6 +487,14 @@ def _capture_ui_once() -> str:
     path = f"/sdcard/eplus-ui-{uuid4().hex}.xml"
     base = [ADB] + (["-s", SERIAL] if SERIAL else [])
     def run(*args, timeout):
+        # On-device the same shell commands run through the local transport;
+        # results are normalised back to bytes so the parsing below is shared.
+        if on_device_mode():
+            res = get_transport().run(["shell", *args], timeout=timeout)
+            return subprocess.CompletedProcess(
+                res.args, res.returncode,
+                (res.stdout or "").encode("utf-8", "ignore"),
+                (res.stderr or "").encode("utf-8", "ignore"))
         return subprocess.run(base + ["shell", *args], capture_output=True, timeout=timeout)
 
     try:
@@ -739,10 +788,20 @@ def verify_adb_target_pid(pid: int, serial: str) -> str:
     on certain ART/Android versions. ADB is the authoritative PID source.
     Never guess if PID was recycled or belongs to an unrelated process.
     """
-    if not ADB or not serial or not isinstance(pid, int) or pid <= 0:
+    if not serial or not isinstance(pid, int) or pid <= 0:
+        raise RuntimeError("ADB executable, device serial, or Google One PID is invalid.")
+    if not on_device_mode() and not ADB:
         raise RuntimeError("ADB executable, device serial, or Google One PID is invalid.")
 
     def adb_shell(*command: str):
+        # On-device the PID checks run through the local transport.
+        if on_device_mode():
+            result = get_transport().run(["shell", *command], timeout=12)
+            if result.returncode != 0:
+                raise RuntimeError(
+                    "ADB process inspection failed on %s: %s" %
+                    (serial, (result.stderr or "").strip()[:160]))
+            return (result.stdout or "").strip()
         result = subprocess.run([ADB, "-s", serial, "shell", *command],
                                 capture_output=True, timeout=12)
         if result.returncode != 0:
@@ -1005,7 +1064,10 @@ def process(email, password="", totp_secret="", add=False, card=None,
 def do_check(serial=None):
     global ADB
     ADB = find_adb()
-    ok(f"adb：{ADB}")
+    if on_device_mode():
+        ok("on-device transport (local, no ADB)")
+    else:
+        ok(f"adb：{ADB}")
     pick_device(serial)
     ensure_root()
     ensure_network()

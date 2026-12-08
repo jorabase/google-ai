@@ -2,7 +2,7 @@
 
 Steps:
     1. Check the installed Python version.
-    2. Install the pinned Frida 16.5.9 build used by this implementation.
+    2. Install the pinned Frida 17.31.0 build used by this implementation.
     3. Locate ADB (environment, PATH, MuMu) or download platform-tools.
     4. Connect the emulator and run ultra0.py --check.
 
@@ -62,20 +62,20 @@ def check_python():
 
 
 def install_frida():
-    step("Installing pinned Frida 16.5.9")
+    step("Installing pinned Frida 17.31.0")
     try:
         import frida
-        if frida.__version__ == "16.5.9":
+        if frida.__version__ == "17.31.0":
             ok(f"Frida {frida.__version__} is already installed")
             return
-        warn(f"Current Frida is {frida.__version__}; switching to pinned 16.5.9...")
+        warn(f"Current Frida is {frida.__version__}; switching to pinned 17.31.0...")
     except Exception:
         pass
 
     cmds = [
-        [sys.executable, "-m", "pip", "install", "--no-cache-dir", "frida==16.5.9"],
+        [sys.executable, "-m", "pip", "install", "--no-cache-dir", "frida==17.31.0"],
         [sys.executable, "-m", "pip", "install", "--no-cache-dir",
-         "-i", "https://pypi.tuna.tsinghua.edu.cn/simple", "frida==16.5.9"],
+         "-i", "https://pypi.tuna.tsinghua.edu.cn/simple", "frida==17.31.0"],
     ]
     for c in cmds:
         print("   " + " ".join(c[2:]))
@@ -89,7 +89,7 @@ def install_frida():
         importlib.reload(frida)
         ok(f"Frida {frida.__version__} installed")
     except Exception as e:
-        die(f"Failed to install Frida: {e}\n   Run: pip install frida==16.5.9")
+        die(f"Failed to install Frida: {e}\n   Run: pip install frida==17.31.0")
 
 
 def adb_is_working(adb: Path | str) -> bool:

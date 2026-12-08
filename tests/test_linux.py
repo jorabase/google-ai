@@ -128,7 +128,7 @@ class LinuxAdapterTests(unittest.TestCase):
                  patch("macos_runner.sys.platform", "linux"), \
                  patch("macos_runner.locate_adb", return_value="/example/adb"), \
                  patch("device_diagnostics.locate_adb", return_value="/example/adb"), \
-                 patch("macos_runner.metadata.version", return_value="16.5.9"), \
+                 patch("macos_runner.metadata.version", return_value="17.31.0"), \
                  patch("macos_runner.online_serials", return_value=[]), \
                  patch("device_diagnostics._run", return_value=subprocess.CompletedProcess(
                      [], 0, f"List of devices attached\n{suffix}", "")):
@@ -138,7 +138,7 @@ class LinuxAdapterTests(unittest.TestCase):
     def test_ambiguous_device_fails_before_engine(self):
         with patch("macos_runner.sys.platform", "linux"), \
              patch("macos_runner.locate_adb", return_value="/example/adb"), \
-             patch("macos_runner.metadata.version", return_value="16.5.9"), \
+             patch("macos_runner.metadata.version", return_value="17.31.0"), \
              patch("macos_runner.online_serials", return_value=["first", "second"]), \
              patch("macos_runner.auto_select_device", return_value="first") as choose, \
              patch("macos_runner.run_engine") as engine, redirect_stdout(StringIO()):
@@ -146,33 +146,46 @@ class LinuxAdapterTests(unittest.TestCase):
             choose.assert_not_called()
             engine.assert_not_called()
 
-    def test_android_16_and_newer_block_every_stage_before_engine(self):
-        for sdk in ("36", "37", ""):
+    def test_android_16_allowed_with_frida_17_pin(self):
+        # The Android-16 block is version-aware: Frida 17.1.4 added Android 16
+        # support, and the pin is now 17.31.0, so SDK 36/37 must NOT block.
+        # An unreadable SDK version still fails closed.
+        for sdk in ("36", "37"):
             with self.subTest(sdk=sdk), patch("macos_runner.sys.platform", "linux"), \
                  patch("macos_runner.locate_adb", return_value="/example/adb"), \
-                 patch("macos_runner.metadata.version", return_value="16.5.9"), \
+                 patch("macos_runner.metadata.version", return_value="17.31.0"), \
                  patch("macos_runner.online_serials", return_value=["mock-device"]), \
                  patch("device_diagnostics._run", return_value=subprocess.CompletedProcess(
-                     [], 0, sdk + "\n", "")) as adb, \
-                 patch("macos_runner.run_engine") as engine, \
-                 patch("sys.stderr", new_callable=StringIO) as errors:
-                for step in range(6):
-                    args = ["--step", str(step)]
-                    if step >= 2:
-                        args.append("--confirmed")
-                    if step >= 3:
-                        args.append("--active-confirmed")
-                    self.assertEqual(adapter.main(args), 1)
-                engine.assert_not_called()
-                adb.assert_called_with(os.path.abspath("/example/adb"), [
-                    "-s", "mock-device", "shell", "getprop", "ro.build.version.sdk",
-                ])
-                self.assertIn("predates Android 16" if sdk else "Could not read", errors.getvalue())
+                     [], 0, sdk + "\n", "")):
+                self.assertEqual(adapter.preflight(),
+                                 (os.path.abspath("/example/adb"), "mock-device"))
+        with patch("macos_runner.sys.platform", "linux"), \
+             patch("macos_runner.locate_adb", return_value="/example/adb"), \
+             patch("macos_runner.metadata.version", return_value="17.31.0"), \
+             patch("macos_runner.online_serials", return_value=["mock-device"]), \
+             patch("device_diagnostics._run", return_value=subprocess.CompletedProcess(
+                 [], 0, "\n", "")):
+            with self.assertRaisesRegex(RuntimeError, "Could not read"):
+                adapter.preflight()
+
+    def test_android_16_blocked_below_frida_17_1_4(self):
+        # The block itself still applies when the pinned Frida predates
+        # Android 16 support: patch the pin down and SDK 36 must block.
+        with patch("macos_runner.sys.platform", "linux"), \
+             patch("macos_runner.locate_adb", return_value="/example/adb"), \
+             patch("macos_runner.metadata.version", return_value="16.5.9"), \
+             patch("macos_runner.online_serials", return_value=["mock-device"]), \
+             patch("device_diagnostics._run", return_value=subprocess.CompletedProcess(
+                 [], 0, "36\n", "")), \
+             patch.object(adapter, "FRIDA_REQUIRED", "16.5.9"), \
+             patch.object(diagnostics, "FRIDA_REQUIRED", "16.5.9"):
+            with self.assertRaisesRegex(RuntimeError, "predates Android 16"):
+                adapter.preflight()
 
     def test_android_15_preflight_can_select_the_single_device(self):
         with patch("macos_runner.sys.platform", "linux"), \
              patch("macos_runner.locate_adb", return_value="/example/adb"), \
-             patch("macos_runner.metadata.version", return_value="16.5.9"), \
+             patch("macos_runner.metadata.version", return_value="17.31.0"), \
              patch("macos_runner.online_serials", return_value=["mock-device"]), \
              patch("device_diagnostics._run", return_value=subprocess.CompletedProcess(
                  [], 0, "35\n", "")):

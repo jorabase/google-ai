@@ -15,11 +15,11 @@ spec.loader.exec_module(mod)
 
 class FridaCompatibilityTests(unittest.TestCase):
     def test_pinned_host_is_not_reinstalled(self):
-        with patch("importlib.metadata.version", return_value="16.5.9"), patch.object(mod.subprocess, "run") as run:
+        with patch("importlib.metadata.version", return_value="17.31.0"), patch.object(mod.subprocess, "run") as run:
             mod.ensure_frida_client()
             run.assert_not_called()
 
-    def test_frida_17_downgrades_and_restarts(self):
+    def test_mismatched_frida_reinstalls_and_restarts(self):
         with patch("importlib.metadata.version", return_value="17.27.0"), \
              patch.dict(os.environ, {"ULTRA0_FRIDA_REPAIR_ATTEMPTED": "0"}), \
              patch.object(mod.subprocess, "run", return_value=MagicMock(returncode=0)), \
@@ -40,7 +40,7 @@ class FridaCompatibilityTests(unittest.TestCase):
     def test_matching_server_is_kept(self):
         def shell(*args, **kwargs):
             if "pidof frida-server" in args[-1]: return "4123"
-            if "--version" in args[-1]: return "16.5.9"
+            if "--version" in args[-1]: return "17.31.0"
             raise AssertionError(args)
         with patch.object(mod, "ensure_frida_client"), patch.object(mod, "sh", side_effect=shell) as adb:
             mod.ensure_frida_server()
@@ -58,7 +58,7 @@ class FridaCompatibilityTests(unittest.TestCase):
             if "kill 4123" in command: state["pid"] = ""; return ""
             if args[0] == "push":
                 state["pushed"] = True
-                state["version"] = "16.5.9"
+                state["version"] = "17.31.0"
                 return ""
             if "shell id" in command: return "uid=0(root)"
             if "nohup " in command: state["pid"] = "8200"; return ""

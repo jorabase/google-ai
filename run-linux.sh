@@ -48,15 +48,17 @@ if ! command -v python3 >/dev/null 2>&1 ||
   printf '%s\n' "Install Python 3.10+ to run this toolkit." >&2
   exit 2
 fi
-if ! adb=$(command -v "${ADB_PATH:-adb}") || [ ! -x "$adb" ] || [ -d "$adb" ]; then
-  printf '%s\n' "Install Android SDK Platform-Tools and add adb to PATH or set ADB_PATH to its executable." >&2
-  exit 2
+if [ "${EPLUS_ON_DEVICE:-0}" != "1" ]; then
+  if ! adb=$(command -v "${ADB_PATH:-adb}") || [ ! -x "$adb" ] || [ -d "$adb" ]; then
+    printf '%s\n' "Install Android SDK Platform-Tools and add adb to PATH or set ADB_PATH to its executable." >&2
+    exit 2
+  fi
+  case "$adb" in
+    /*) ;;
+    *) adb="$PWD/$adb" ;;
+  esac
+  export ADB_PATH="$adb"
 fi
-case "$adb" in
-  /*) ;;
-  *) adb="$PWD/$adb" ;;
-esac
-export ADB_PATH="$adb"
 
 cd "$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)"
 if [ ! -x .venv/bin/python ] && ! python3 -m venv .venv; then

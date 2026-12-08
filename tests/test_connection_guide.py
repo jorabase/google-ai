@@ -77,14 +77,14 @@ class ConnectionGuideTests(unittest.TestCase):
 
     def test_missing_adb_gives_windows_guidance(self):
         with patch.object(diag, "locate_adb", return_value=None), \
-             patch.object(diag.metadata, "version", return_value="16.5.9"):
+             patch.object(diag.metadata, "version", return_value="17.31.0"):
             found = diag.inspect_connection("win32")
         self.assertIn("MuMu", found.guidance)
         self.assertNotIn("brew", found.guidance)
 
     def test_unauthorized_device_has_actionable_message(self):
         with patch.object(diag, "locate_adb", return_value="adb"), \
-             patch.object(diag.metadata, "version", return_value="16.5.9"), \
+             patch.object(diag.metadata, "version", return_value="17.31.0"), \
              patch.object(diag, "_run", return_value=result("List of devices attached\nemulator-5554 unauthorized\n")):
             found = diag.inspect_connection("win32")
         self.assertEqual(found.status, "no_online_device")
@@ -92,7 +92,7 @@ class ConnectionGuideTests(unittest.TestCase):
 
     def test_multiple_devices_fail_closed(self):
         with patch.object(diag, "locate_adb", return_value="adb"), \
-             patch.object(diag.metadata, "version", return_value="16.5.9"), \
+             patch.object(diag.metadata, "version", return_value="17.31.0"), \
              patch.object(diag, "_run", return_value=result("List of devices attached\nemulator-5554 device\n127.0.0.1:16384 device\n")) as run:
             found = diag.inspect_connection("win32")
         self.assertEqual(found.status, "ambiguous")
@@ -114,7 +114,7 @@ class ConnectionGuideTests(unittest.TestCase):
                 return result("uid=2000(shell) gid=2000(shell)\n")
             raise AssertionError(args)
         with patch.object(diag, "locate_adb", return_value="adb"), \
-             patch.object(diag.metadata, "version", return_value="16.5.9"), \
+             patch.object(diag.metadata, "version", return_value="17.31.0"), \
              patch.object(diag, "_run", side_effect=fake_run):
             found = diag.inspect_connection("darwin")
         self.assertEqual(found.status, "connected")
@@ -133,7 +133,7 @@ class ConnectionGuideTests(unittest.TestCase):
                 return result("package:/data/app/play/base.apk\n")
             return result("", 1)
         with patch.object(diag, "locate_adb", return_value="adb"), \
-             patch.object(diag.metadata, "version", return_value="16.5.9"), \
+             patch.object(diag.metadata, "version", return_value="17.31.0"), \
              patch.object(diag, "_run", side_effect=fake_run):
             found = diag.inspect_connection("win32")
         self.assertEqual(found.status, "missing_google_one")
@@ -147,7 +147,7 @@ class ConnectionGuideTests(unittest.TestCase):
                 return result("package:/data/app/one/base.apk\n")
             return result("", 1)
         with patch.object(diag, "locate_adb", return_value="adb"), \
-             patch.object(diag.metadata, "version", return_value="16.5.9"), \
+             patch.object(diag.metadata, "version", return_value="17.31.0"), \
              patch.object(diag, "_run", side_effect=fake_run):
             found = diag.inspect_connection("win32")
         self.assertEqual(found.status, "missing_google_play")

@@ -18,6 +18,9 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
+# Imported after ROOT is on sys.path (this file runs as a script).
+from eplus_transport import LOCAL_SERIAL, on_device_mode
+
 
 class RuntimeUICaptureError(RuntimeError):
     """A recognized UI capture failure, mapped to the shared exit code 23."""
@@ -27,8 +30,9 @@ def open_android_accounts(serial, *, single_device=False):
     from device_diagnostics import locate_adb
     from device_selector import adb_command, online_serials, prefer_alias, same_boot_transports
 
-    adb = locate_adb()
-    if not adb:
+    # On-device the adb lookup is skipped; the local transport is the device.
+    adb = None if on_device_mode() else locate_adb()
+    if not adb and not on_device_mode():
         return "missing_adb"
     online = online_serials(adb, distinguish_failure=True)
     if online is None:
@@ -55,8 +59,9 @@ def read_active_play_profile(close_apps=False, serial=None):
     )
     import ultra0
 
-    adb = locate_adb()
-    if not adb:
+    # On-device the adb lookup is skipped; the local transport is the device.
+    adb = None if on_device_mode() else locate_adb()
+    if not adb and not on_device_mode():
         return {"status": "adb_missing"}
     online = online_serials(adb, distinguish_failure=True)
     if online is None:
@@ -89,13 +94,21 @@ def resolve_value(command, serial=None, vmindex=None, close_apps=False):
         if command == "active-play-profile":
             return json.dumps(read_active_play_profile(close_apps=close_apps, serial=serial), separators=(",", ":"))
         if command == "adb":
+            # On-device there is no adb binary; "local" names the transport.
+            if on_device_mode():
+                return LOCAL_SERIAL
             import setup_env
             return str(setup_env.find_adb())
         if command == "device":
+            if on_device_mode():
+                return LOCAL_SERIAL
             import setup_env
             from device_selector import auto_select_device
             return auto_select_device(setup_env.find_adb()) or ""
         if command == "connect-device":
+            # On-device the phone itself is already the device.
+            if on_device_mode():
+                return LOCAL_SERIAL
             import setup_env
             return setup_env.connect_emulator(setup_env.find_adb()) or ""
         if command == "android-account-settings":
@@ -113,8 +126,9 @@ def resolve_value(command, serial=None, vmindex=None, close_apps=False):
             from device_diagnostics import locate_adb
             from device_selector import online_serials
             import ultra0
-            adb = locate_adb()
-            if not adb or not serial or serial not in online_serials(adb):
+            # On-device the adb lookup is skipped; the local transport is used.
+            adb = None if on_device_mode() else locate_adb()
+            if (not adb and not on_device_mode()) or not serial or serial not in online_serials(adb):
                 raise RuntimeError("Existing Android transport unavailable")
             ultra0.ADB = adb
             ultra0.SERIAL = serial

@@ -1,11 +1,14 @@
 """ADB, root, Frida and Google One helpers for Plan A."""
 
 import os
+import socket
 import subprocess
 import sys
 import tempfile
 import time
 from pathlib import Path
+
+from eplus_transport import LOCAL_SERIAL, get_transport, on_device_mode
 
 PKG = "com.google.android.apps.subscriptions.red"
 VENDING = "com.android.vending"
@@ -40,11 +43,27 @@ def find_adb():
 
 
 def sh(*args, timeout=60, check=False):
-    command = [ADB] + (["-s", SERIAL] if SERIAL else []) + list(args)
-    result = subprocess.run(command, capture_output=True, timeout=timeout)
+    """Run a device command through the transport and return its stdout.
+
+    ``shell <cmd>`` goes through ``transport.shell()``; ``push``/``pull``
+    through the transport's file copy; every other adb subcommand is passed
+    (with the ``-s <serial>`` prefix, when a serial is set) to
+    ``transport.run()``. PC behaviour is unchanged; on-device the same calls
+    run as root via ``su -c`` / ``cp`` with the pseudo-serial ``local``.
+    """
+    transport = get_transport(ADB, SERIAL)
+    if args and args[0] == "shell":
+        result = transport.shell(" ".join(args[1:]), timeout=timeout)
+    elif args and args[0] == "push":
+        result = transport.push(args[1], args[2], timeout=timeout)
+    elif args and args[0] == "pull":
+        result = transport.pull(args[1], args[2], timeout=timeout)
+    else:
+        argv = ((["-s", SERIAL] if SERIAL else []) + list(args))
+        result = transport.run(argv, timeout=timeout)
     if check and result.returncode != 0:
-        raise RuntimeError(result.stderr.decode("utf-8", "ignore")[:300])
-    return result.stdout.decode("utf-8", "ignore").strip()
+        raise RuntimeError((result.stderr or "")[:300])
+    return (result.stdout or "").strip()
 
 
 def note(message):
@@ -124,8 +143,27 @@ def stop_frida_server():
 
 
 def ensure_frida_server(port=27042):
-    """Match the host Frida version and keep the server running through an ADB session."""
+    """Match the host Frida version and keep the server running through an ADB session.
+
+    On-device guard (Step 2 only; the full auto-kill removal is Step 3): if
+    frida-server is already listening on 127.0.0.1:<port>, return at once —
+    the running server is never touched, killed, or replaced. If it is not
+    listening, fail closed with a clear message instead of starting,
+    downloading, or replacing anything on-device.
+    """
     global FRIDA_PROCESS
+    if on_device_mode():
+        try:
+            with socket.create_connection(("127.0.0.1", port), timeout=3):
+                pass
+        except OSError:
+            sys.exit(
+                "frida-server is not listening on 127.0.0.1:%d on-device. "
+                "Start frida-server manually (as root) and retry; the toolkit "
+                "does not start or replace it on-device." % port
+            )
+        ok("frida-server is already listening on 127.0.0.1:%d (on-device; left untouched)." % port)
+        return
     stop_frida_server()
     try:
         import frida

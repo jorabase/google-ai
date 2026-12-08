@@ -7,11 +7,21 @@ one with Google One installed. Never choose arbitrarily among candidates.
 import re
 import subprocess
 
+from eplus_transport import get_transport, on_device_mode
+
 GOOGLE_ONE = "com.google.android.apps.subscriptions.red"
 BOOT_UUID = re.compile(r"^[a-fA-F0-9]{8}-(?:[a-fA-F0-9]{4}-){3}[a-fA-F0-9]{12}$")
 
 
 def adb_command(adb, *args, timeout=8):
+    # On-device there is no adb binary: route through the local transport
+    # (``adb`` is ignored there; callers pass None). Unsupported subcommands
+    # return None, matching the failure contract of the ADB path.
+    if on_device_mode():
+        try:
+            return get_transport().run(list(args))
+        except (OSError, subprocess.TimeoutExpired, ValueError):
+            return None
     try:
         return subprocess.run([str(adb), *args], capture_output=True,
                               text=True, errors="replace", timeout=timeout)

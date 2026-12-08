@@ -229,7 +229,7 @@ class UltraCheckoutTests(unittest.TestCase):
         from unittest.mock import patch
         import ultra_checkout
 
-        with patch("ultra_checkout.importlib.metadata.version", return_value="16.5.9"), \
+        with patch("ultra_checkout.importlib.metadata.version", return_value="17.31.0"), \
              patch("ultra_checkout.subprocess.run") as run_pip:
             ultra_checkout._ensure_pinned_frida()
         run_pip.assert_not_called()
@@ -237,12 +237,12 @@ class UltraCheckoutTests(unittest.TestCase):
         with patch.dict("sys.modules", {}, clear=False) as modules:
             modules.pop("frida", None)
             with patch("ultra_checkout.importlib.metadata.version",
-                       side_effect=[importlib.metadata.PackageNotFoundError, "16.5.9"]), \
+                       side_effect=[importlib.metadata.PackageNotFoundError, "17.31.0"]), \
                  patch("ultra_checkout.subprocess.run", return_value=type("R", (), {"returncode": 0})()) as run_pip, \
                  patch("ultra_checkout.importlib.invalidate_caches") as inv:
                 ultra_checkout._ensure_pinned_frida()
         run_pip.assert_called_once()
-        self.assertIn("frida==16.5.9", run_pip.call_args.args[0])
+        self.assertIn("frida==17.31.0", run_pip.call_args.args[0])
         inv.assert_called_once()
 
         with patch.dict("sys.modules", {}, clear=False) as modules:
@@ -253,7 +253,7 @@ class UltraCheckoutTests(unittest.TestCase):
                 with redirect_stdout(io.StringIO()) as out:
                     code = ultra_checkout.run("emulator-5554", "tester@example.com")
         self.assertEqual(code, 1)
-        self.assertIn("Frida 16.5.9 could not be installed", out.getvalue())
+        self.assertIn("Frida 17.31.0 could not be installed", out.getvalue())
 
     def test_safe_error_reporting_for_root_state_and_launch_failures(self):
         from unittest.mock import patch

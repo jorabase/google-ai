@@ -303,7 +303,7 @@ class CoreTests(unittest.TestCase):
             "No online Android device. Check adb devices.": "device_missing",
             "Android device changed since Step 1; no checkout started": "device_mismatch",
             "Multiple different Android devices detected. Disconnect extras.": "device_ambiguous",
-            "Frida 16.5.9 required (found none).": "frida_missing",
+            "Frida 17.31.0 required (found none).": "frida_missing",
             "Google Play account changed during checks; stop before checkout": "account_mismatch",
             "Google Play account lookup failed; no checkout started": "account_unavailable",
             "Google Play offer listing failed; checkout not started": "offer_query_failed",
@@ -342,7 +342,7 @@ class CoreTests(unittest.TestCase):
                 self.assertFalse(shown.can_review)
 
     def test_setup_only_when_pinned_frida_is_missing(self):
-        with patch("tui_core.importlib.metadata.version", return_value="16.5.9"):
+        with patch("tui_core.importlib.metadata.version", return_value="17.31.0"):
             self.assertFalse(needs_setup())
         with patch("tui_core.importlib.metadata.version", return_value="16.4.0"):
             self.assertTrue(needs_setup())

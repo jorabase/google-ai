@@ -23,10 +23,11 @@ import time
 
 from device_diagnostics import inspect_connection, linux_frida_compatibility_issue, locate_adb
 from device_selector import auto_select_device, online_serials
+from eplus_transport import LOCAL_SERIAL, get_transport, on_device_mode
 from tui_core import MESSAGES, offer_explorer_lines
 
 ROOT = Path(__file__).resolve().parent
-FRIDA_REQUIRED = "16.5.9"
+FRIDA_REQUIRED = "17.31.0"
 REPORT_DIR = ROOT / "ultra0-report"
 LINUX_WORKDIR = "EPLUS_LINUX_STAGE_WORKDIR"
 EMAIL = re.compile(r"^[a-z0-9._%+\-]+@[a-z0-9.\-]+\.[a-z]{2,}$")
@@ -47,8 +48,36 @@ def stage_command(step: int, serial: str, account: str = "",
     raise ValueError("Legacy Pro checkout has been retired; use the dashboard.")
 
 
-def preflight(expected_serial: str = "") -> tuple[str, str]:
+def preflight(expected_serial: str = "") -> tuple[str | None, str]:
     linux = sys.platform == "linux"
+    if on_device_mode():
+        # On-device: no adb binary is required. The local transport is the
+        # only device, identified by the pseudo-serial "local". The Frida
+        # pin is still enforced; the Android-16 check is version-aware
+        # (see device_diagnostics.linux_frida_compatibility_issue).
+        try:
+            installed = metadata.version("frida")
+        except metadata.PackageNotFoundError:
+            installed = None
+        if installed != FRIDA_REQUIRED:
+            raise RuntimeError(
+                f"Frida {FRIDA_REQUIRED} required (found {installed or 'none'}). "
+                "Use run-linux.sh to prepare the local virtual environment."
+            )
+        devices = []
+        response = get_transport().devices()
+        for line in (response.stdout or "").splitlines()[1:]:
+            fields = line.split()
+            if len(fields) >= 2 and fields[1] == "device":
+                devices.append(fields[0])
+        if not devices:
+            raise RuntimeError("No online Android device. Check adb devices.")
+        if expected_serial and expected_serial not in devices:
+            raise RuntimeError("Android device changed since Step 1; no checkout started")
+        serial = LOCAL_SERIAL
+        if linux and (issue := linux_frida_compatibility_issue(None, serial)):
+            raise RuntimeError(issue)
+        return None, serial
     adb = locate_adb("linux") if linux else os.environ.get("ADB_PATH") or shutil.which("adb")
     if not adb:
         raise RuntimeError(
@@ -90,6 +119,8 @@ def preflight(expected_serial: str = "") -> tuple[str, str]:
 
 
 def show_android_details(adb: str, serial: str) -> None:
+    if on_device_mode():
+        return
     try:
         result = subprocess.run(
             [adb, "-s", serial, "shell",
@@ -106,6 +137,9 @@ def show_android_details(adb: str, serial: str) -> None:
 
 def run_engine(command: list[str], env: dict[str, str]) -> int:
     workdir = env.get(LINUX_WORKDIR)
+    # Clear notice marker: on-device runs use the local transport, not ADB.
+    if on_device_mode():
+        print("On-device mode: local transport (no ADB).", flush=True)
     # Preserve native macOS output; the Linux adapter forwards only fixed
     # messages. Both paths intercept the explicit setup failure signal.
     notices = (
@@ -113,7 +147,7 @@ def run_engine(command: list[str], env: dict[str, str]) -> int:
         ("root is unavailable", "Root is unavailable. Check root authorization on Android."),
         ("environment preflight passed", "Android environment preflight passed."),
         ("downloading official matching frida", "Downloading the matching Android Frida server."),
-        ("frida-server 16.5.9 started", "Android Frida server started."),
+        ("frida-server 17.31.0 started", "Android Frida server started."),
         ("could not start", "An Android service could not start. Check device root and compatibility."),
         ("calledprocesserror", "An Android command failed. Check USB connection and device permissions."),
         ("action required:", "Action required: Complete the prompt on Android, then confirm here."),
@@ -311,7 +345,11 @@ def main(argv: list[str] | None = None) -> int:
     try:
         adb, serial = preflight()
         env = os.environ.copy()
-        env["ADB_PATH"] = adb
+        if adb:
+            env["ADB_PATH"] = adb
+        if on_device_mode():
+            # The engine subprocess must inherit on-device mode.
+            env["EPLUS_ON_DEVICE"] = "1"
         env["PYTHONIOENCODING"] = "utf-8:backslashreplace"
         env["PYTHONUTF8"] = "1"
         env.pop(LINUX_WORKDIR, None)

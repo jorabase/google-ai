@@ -131,13 +131,24 @@ if is_termux; then
     # module is needed.
     # (--dry-run was already parsed out of "$@" above, into STAGE_ARGS.)
     # A user-asserted EPLUS_MODULES_STAGED=1 means the modules are
-    # already on the host (e.g. manually copied with `su -c cp`): skip
-    # staging entirely and pass the flag through into the guest, so the
-    # launcher never re-fails a staging check the user already bypassed.
+    # already on the host (e.g. manually copied with `su -c cp`) — but
+    # it does not prove they are. A missing module_910.apk makes the
+    # Frida DexClassLoader silently empty, so BillingClient is
+    # unresolvable (ClassNotFoundException with an empty DexPathList).
+    # The staging script is idempotent: it verifies each host file
+    # (size/sha) and skips copying when correct, so re-running it here
+    # only repairs a genuinely missing or wrong file. Best-effort: if
+    # staging fails, the user-asserted flag still stands (STAGING_OK=1)
+    # and the run continues; the hook reports the precise fix if a
+    # module is actually needed.
     if [ "${EPLUS_MODULES_STAGED:-}" = "1" ]; then
-        echo "note: EPLUS_MODULES_STAGED=1 is set; skipping host-side module staging."
-        echo "The billing modules are assumed to be already on the Android host."
+        echo "note: EPLUS_MODULES_STAGED=1 is set; verifying the billing modules are on the host."
         STAGING_OK=1
+        if [ -f "$SCRIPT_DIR/scripts/stage-module-host.sh" ]; then
+            if ! sh "$SCRIPT_DIR/scripts/stage-module-host.sh" $STAGE_ARGS; then
+                echo "WARNING: host-side module verification failed (see above); continuing with the user-asserted flag."
+            fi
+        fi
     elif [ -f "$SCRIPT_DIR/scripts/stage-module-host.sh" ]; then
         if sh "$SCRIPT_DIR/scripts/stage-module-host.sh" $STAGE_ARGS; then
             if [ -z "$STAGE_ARGS" ]; then

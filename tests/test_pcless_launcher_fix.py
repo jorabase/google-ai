@@ -16,6 +16,13 @@ Two failures from running the c0184d92 launcher on the phone:
    (the staging script always ran, and on failure the flag was never
    passed into the guest).
 
+   The bypass in (2) was later changed by the billing-loader fix: with
+   the flag set the staging script now runs as an idempotent
+   verify-and-repair step instead of being skipped, because a missing
+   ``module_910.apk`` otherwise fails the Frida boot with an empty
+   DexPathList; a staging failure still never clears the
+   user-asserted flag (see ``ModulesStagedBypassTests``).
+
 Nothing here connects to a device, Frida or Google Play: all Android
 commands are answered by fake binaries in a temporary PATH.
 """
@@ -215,7 +222,13 @@ class LauncherBypassHarness:
 
 
 class ModulesStagedBypassTests(unittest.TestCase):
-    def test_flag_set_skips_staging_and_passes_flag_to_guest(self):
+    def test_flag_set_verifies_staging_and_keeps_flag_on_failure(self):
+        # The flag no longer skips staging: the staging script is
+        # idempotent (it verifies each host file and only copies when a
+        # file is missing or wrong), so re-running it repairs a missing
+        # module_910.apk instead of sailing through to a cryptic Frida
+        # ClassNotFoundException. A staging failure must still never
+        # clear the user-asserted flag.
         harness = LauncherBypassHarness(
             self, {"EPLUS_MODULES_STAGED": "1", "FAKE_SU_MODE": "plain",
                    "STAGE_EXIT": "1"})
@@ -223,14 +236,38 @@ class ModulesStagedBypassTests(unittest.TestCase):
             result = harness.run()
             self.assertEqual(result.returncode, 0,
                              result.stdout + result.stderr)
-            self.assertIn("skipping host-side module staging",
+            self.assertIn("verifying the billing modules",
                           result.stdout)
-            self.assertFalse(harness.marker_log.exists(),
-                             "staging script must not run with the flag set")
+            self.assertTrue(harness.marker_log.exists(),
+                            "staging script must run to verify host "
+                            "files with the flag set")
+            self.assertIn("WARNING: host-side module verification failed",
+                          result.stdout)
             args = harness.proot_args()
-            self.assertEqual(args[1], "1")  # STAGING_OK into the guest
+            self.assertEqual(args[1], "1")  # user-asserted flag stands
             self.assertEqual(args[2], "pro_trial_stack.py")
             self.assertIn("olidmounshi@gmail.com", args)
+        finally:
+            harness.cleanup()
+
+    def test_flag_set_staging_success_passes_flag_to_guest(self):
+        harness = LauncherBypassHarness(
+            self, {"EPLUS_MODULES_STAGED": "1", "FAKE_SU_MODE": "plain",
+                   "STAGE_EXIT": "0"})
+        try:
+            result = harness.run()
+            self.assertEqual(result.returncode, 0,
+                             result.stdout + result.stderr)
+            self.assertIn("verifying the billing modules",
+                          result.stdout)
+            self.assertTrue(harness.marker_log.exists(),
+                            "staging script must run to verify host "
+                            "files with the flag set")
+            self.assertNotIn("WARNING: host-side module verification",
+                             result.stdout)
+            args = harness.proot_args()
+            self.assertEqual(args[1], "1")  # staging ok, passed through
+            self.assertEqual(args[2], "pro_trial_stack.py")
         finally:
             harness.cleanup()
 

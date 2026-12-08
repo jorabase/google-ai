@@ -194,7 +194,7 @@ def build_launch_message(stage, offers, old_token=""):
 
 
 FRIDA_JS = r'''// Plan A uses Billing 9.1.0 item replacement and manual confirmation.
-var dexLoader = null, ctxRef = null, clientRef = null;
+var dexLoader = null, billingLoader = null, ctxRef = null, clientRef = null;
 var pdMap = {}, replacementParamsClass = null, billingReady = false, pending = [];
 var KEEP_EXISTING = 6;
 var CATALOG_ONLY = false;
@@ -235,7 +235,7 @@ function getActivity() {
 }
 
 function queryProducts(products) {
-  L(dexLoader);
+  L(billingLoader);
   var Product = Java.use("com.android.billingclient.api.QueryProductDetailsParams$Product");
   var Params = Java.use("com.android.billingclient.api.QueryProductDetailsParams");
   var Listener = Java.use("com.android.billingclient.api.ProductDetailsResponseListener");
@@ -243,7 +243,7 @@ function queryProducts(products) {
     name: "pa.Q" + Date.now(), implements: [Listener], methods: {
       onProductDetailsResponse: function(result, detailsOrResult, maybeList) {
         try {
-          L(dexLoader);
+          L(billingLoader);
           var list = maybeList || (detailsOrResult && detailsOrResult.getProductDetailsList
             ? detailsOrResult.getProductDetailsList() : detailsOrResult);
           var code = result.getResponseCode();
@@ -320,7 +320,7 @@ function queryProducts(products) {
 
 function launch(message) {
   S({ev: "launch_stage", detail: "begin"});
-  L(dexLoader);
+  L(billingLoader);
   if (!replacementParamsClass) throw new Error("Plan A requires the Billing 9.1.0 item replacement API.");
   var PDP = Java.use("com.android.billingclient.api.BillingFlowParams$ProductDetailsParams");
   var BFP = Java.use("com.android.billingclient.api.BillingFlowParams");
@@ -363,7 +363,7 @@ function launch(message) {
     name: "pa.R" + Date.now(), implements: [Runnable], methods: {
       run: function() {
         try {
-          L(dexLoader);
+          L(billingLoader);
           var Activity = Java.use("android.app.Activity");
           var result = clientRef.launchBillingFlow(Java.cast(activity, Activity), params);
           S({ev: "launched", stage: message.stage, code: result.getResponseCode(),
@@ -376,7 +376,7 @@ function launch(message) {
 }
 
 function queryPurchases() {
-  L(dexLoader);
+  L(billingLoader);
   var Params = Java.use("com.android.billingclient.api.QueryPurchasesParams");
   var Listener = Java.use("com.android.billingclient.api.PurchasesResponseListener");
   var callback = Java.registerClass({
@@ -423,6 +423,46 @@ function commandHandler(message) {
 }
 recv("command", commandHandler);
 
+function moduleStatus() {
+  // Name the host module files and whether each is actually present, so
+  // a missing module is diagnosable instead of a bare ClassNotFoundException.
+  // java.io.File is a boot-classpath class, so it resolves with any loader.
+  try {
+    var File = Java.use("java.io.File");
+    var parts = [];
+    var names = ["/data/local/tmp/module_910.apk", "/data/local/tmp/module_521.apk"];
+    for (var i = 0; i < names.length; i++) {
+      var f = File.$new(names[i]);
+      parts.push(names[i] + (f.exists() ? (" present (" + f.length() + " bytes)") : " MISSING"));
+    }
+    return " | host modules: " + parts.join("; ") + " — if a module is MISSING, run in Termux: sh scripts/stage-module-host.sh";
+  } catch (_) { return ""; }
+}
+
+function resolveBillingClient() {
+  // Primary: the staged Billing 9.1.0 dex (module_910.apk). If that file
+  // is missing on the host, the DexClassLoader is silently empty and
+  // loadClass throws ClassNotFoundException with an empty DexPathList.
+  try {
+    billingLoader = dexLoader;
+    L(billingLoader);
+    return Java.use("com.android.billingclient.api.BillingClient");
+  } catch (e1) {
+    S({ev: "billing_loader_fallback", from: "module_910", m: String(e1).slice(0, 200)});
+  }
+  // Fallback: the host app's own classloader — Google One bundles the
+  // Play Billing library itself. It may be older than 9.1.0, so the
+  // 9.1.0 replacement-API check later may still fail, but with a clear
+  // message instead of a bare ClassNotFoundException.
+  billingLoader = ctxRef.getClassLoader();
+  L(billingLoader);
+  try {
+    return Java.use("com.android.billingclient.api.BillingClient");
+  } catch (e2) {
+    throw new Error("BillingClient not found in the module_910 dex or the app classloader: " + String(e2));
+  }
+}
+
 function boot() {
   Java.perform(function() {
     try {
@@ -431,8 +471,7 @@ function boot() {
       var Dex = Java.use("dalvik.system.DexClassLoader");
       dexLoader = Dex.$new("/data/local/tmp/module_910.apk",
         ctxRef.getCodeCacheDir().getAbsolutePath(), null, ctxRef.getClassLoader());
-      L(dexLoader);
-      var BillingClient = Java.use("com.android.billingclient.api.BillingClient");
+      var BillingClient = resolveBillingClient();
       var PurchaseListener = Java.use("com.android.billingclient.api.PurchasesUpdatedListener");
       var listener = Java.registerClass({
         name: "pa.L" + Date.now(), implements: [PurchaseListener], methods: {
@@ -476,7 +515,11 @@ function boot() {
         }
       });
       clientRef.startConnection(stateListener.$new());
-    } catch (e) { S({ev: "error", where: "boot", message: String(e)}); }
+    } catch (e) {
+      var msg = String(e);
+      if (msg.indexOf("ClassNotFoundException") !== -1 || msg.indexOf("BillingClient") !== -1) msg += moduleStatus();
+      S({ev: "error", where: "boot", message: msg});
+    }
   });
 }
 

@@ -7,6 +7,9 @@ Frida 17.31.0 already running on `127.0.0.1:27042`. There is no PC host
 and no ADB link: the phone IS the device. On-device commands run via
 root (`su -c`), and the device is addressed by the pseudo-serial
 `local`. See `PORTING-NOTE.md` for the port's origin and scope.
+Windows-only files (`setup_env.py`, MuMu, `.ps1`/`.bat` launchers) are
+excluded from the on-device path; see
+`docs/PCLESS-WINDOWS-EXCLUSIONS.md` for the per-file decisions.
 Diagnostics only: never starts a checkout, never bypasses
 eligibility, and never handles credentials.
 

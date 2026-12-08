@@ -7,16 +7,17 @@
 cmd 在 UTF-8 代码页下按块解码、把半句中文当成命令执行的问题。
 
 用法：
-  python plan_a_launcher.py --stage menu
-  python plan_a_launcher.py --stage envcheck
   python plan_a_launcher.py --stage inspect | auto | initial | add-ultra | strip-base
   python plan_a_launcher.py --stage selftest
   python plan_a_launcher.py --stage cleanup
-  python plan_a_launcher.py --stage docs
+
+注意：menu / envcheck / docs 三个阶段已在 PC-less 移植 Step 4 中移除，
+因为它们引用的 plan_a_menu.py、plan_a_envcheck.py 和中文使用说明文件
+在仓库的任何提交历史里都不存在（git log --all 查不到），无法恢复；
+--stage docs 原来用的 os.startfile() 也是 Windows 专属 API。
 """
 
 import argparse
-import os
 import re
 import subprocess
 import sys
@@ -28,10 +29,7 @@ from sku_catalog import CATALOG
 BASE = Path(__file__).resolve().parent
 REPORT = BASE / "multiline-ultra-report"
 MAIN = BASE / "multiline_ultra.py"
-MENU = BASE / "plan_a_menu.py"
-ENVCHECK = BASE / "plan_a_envcheck.py"
 MODULE_APK = BASE / "modules" / "module_910.apk"
-GUIDE = BASE / "使用说明.md"
 
 ALIAS_RULE = r"[A-Za-z0-9_-]+"
 DEFAULT_ALIAS = "acc1"
@@ -115,20 +113,6 @@ def ask_alias(require_existing=False):
 
 # --------------------------------------------------------------------------- 各阶段
 
-def stage_envcheck():
-    banner("01 环境自检与修复", [
-        "检查 Python / frida / adb / 设备 / ROOT / Play 商店 / Google One / Billing 模块",
-        "能自动修的会直接修：frida 版本、ADB_PATH、frida-server 预下载、状态目录",
-    ])
-    rc = run_py([ENVCHECK, "--fix", "--prefetch-frida-server"])
-    print()
-    if rc == 0:
-        print("  [OK] 环境就绪。建议下一步：跑 02 只读查询，确认能读到 Offer 与订阅。")
-    else:
-        print("  [!] 还有项目没通过，按上面每条 [X] 的提示处理，然后再跑一次本文件。")
-    return rc
-
-
 def stage_selftest():
     banner("07 离线自检（完全不碰手机）", [
         "单元测试 + 语法编译 + Billing 模块 APK 完整性",
@@ -142,11 +126,11 @@ def stage_selftest():
 
     print("\n[2/3] 语法编译")
     rc = run_py(["-m", "py_compile", "multiline_ultra.py", "plan_a_device.py",
-                 "plan_a_menu.py", "plan_a_envcheck.py", "plan_a_launcher.py"])
+                 "plan_a_launcher.py"])
     if rc != 0:
         print("\n  [X] 语法编译失败，看上面的文件名和行号。")
         return rc
-    print("      [OK] 五个 py 全部编译通过")
+    print("      [OK] 三个 py 全部编译通过")
 
     print("\n[3/3] Billing 模块 APK 完整性")
     if not MODULE_APK.is_file():
@@ -164,40 +148,54 @@ def stage_selftest():
     print("      [OK] modules/module_910.apk 完好（%d 字节）" % MODULE_APK.stat().st_size)
 
     print()
-    print("  [OK] 离线自检全部通过。设备侧问题请跑 01_环境自检与修复.bat。")
+    print("  [OK] 离线自检全部通过。设备侧问题请跑本文件 --stage inspect 只读查询。")
     return 0
 
 
 def stage_cleanup():
-    banner("99 清理与收尾", [
-        "停掉设备端 frida 进程、删 /data/local/tmp 下的临时 library.db、清本机缓存",
-        "不会删状态文件（multiline-ultra-report\\*.json 保留）",
-        "什么时候用：上次脚本被强杀、报 frida-server 启动失败、想重新开一轮干净流程",
-    ])
-    import plan_a_envcheck as env
+    """Manual, user-invoked device cleanup (PC-less Step 4).
 
-    adb = env.find_adb()
-    if adb:
-        env.ADB = adb
-        env.SERIAL = None
-        code, out, _err = env.run([adb, "devices"], timeout=30)
-        serials = []
-        if code == 0:
-            for line in out.splitlines()[1:]:
-                parts = line.split()
-                if len(parts) >= 2 and parts[1] == "device":
-                    serials.append(parts[0])
-        if not serials:
-            print("  [!] 没检测到在线设备，跳过设备侧清理。")
-        for serial in serials:
-            print("  设备 %s" % serial)
-            env.run([adb, "-s", serial, "shell",
-                     "ps -A | grep frida | awk '{print $2}' | xargs -r kill -9"], timeout=30)
-            env.run([adb, "-s", serial, "shell",
-                     "rm -f /data/local/tmp/plan_a_library_live.db"], timeout=30)
-            print("      [OK] 已杀 frida 进程、删除临时 library.db")
+    Device calls go through plan_a_device.sh(), which routes via the
+    transport from eplus_transport.py: AdbTransport on a PC, LocalTransport
+    (root ``su -c`` / ``cp``, pseudo-serial ``local``) on-device. The old
+    code imported plan_a_envcheck (a file that never existed in this repo)
+    and killed frida processes over adb.
+
+    Frida decision (Step 3 rule, kept here): the running frida-server is
+    never touched. On-device the frida kill is DISABLED entirely — only
+    the temporary library.db is removed. On a PC the kill still runs, but
+    only after an explicit confirmation below.
+    """
+    banner("99 清理与收尾", [
+        "删 /data/local/tmp 下的临时 library.db、清本机缓存",
+        "不会停设备端 frida 进程：本机运行的 frida-server 永远不动",
+        "不会删状态文件（multiline-ultra-report\\*.json 保留）",
+        "什么时候用：上次脚本被强杀、想重新开一轮干净流程",
+    ])
+    import plan_a_device as dev
+
+    print()
+    try:
+        answer = input("确认清理？只删临时 library.db 和本机缓存，不会停 frida-server [y/N]：").strip().lower()
+    except EOFError:
+        answer = ""
+    if answer not in ("y", "yes"):
+        print("  已取消，未做任何清理。")
+        return 1
+
+    if dev.on_device_mode():
+        print("  本机模式：跳过停 frida 进程（运行中的 frida-server 永远不动）。")
     else:
-        print("  [!] 没找到 adb，只清理本机缓存。")
+        try:
+            dev.kill_frida_processes()
+            print("      [OK] 已停设备端 frida 进程")
+        except Exception as exc:  # noqa: BLE001
+            print("  [!] 停 frida 进程失败：%s" % exc)
+    try:
+        dev.sh("shell", "rm -f /data/local/tmp/plan_a_library_live.db", timeout=30)
+        print("      [OK] 已删设备端临时 library.db")
+    except Exception as exc:  # noqa: BLE001
+        print("  [!] 删设备端临时 library.db 失败：%s" % exc)
 
     print()
     print("  本机缓存清理：")
@@ -217,27 +215,6 @@ def stage_cleanup():
     return 0
 
 
-def stage_docs():
-    if not GUIDE.is_file():
-        print("  [X] 找不到 使用说明.md，请确认整个文件夹是完整解压出来的。")
-        return 1
-    try:
-        os.startfile(str(GUIDE))  # type: ignore[attr-defined]
-    except Exception as exc:  # noqa: BLE001
-        print("  [!] 自动打开失败（%s），手动打开这个文件即可：%s" % (exc, GUIDE))
-        return 1
-    print("  已用默认程序打开 使用说明.md")
-    return 0
-
-
-def stage_menu():
-    banner("Plan A 主菜单", [
-        "30GB + Gmail → 30GB + AI Ultra → AI Ultra",
-        "只会拉起 Play 收银台，不会自动点订阅",
-    ])
-    return run_py([MENU])
-
-
 def stage_inspect():
     banner("02 只读查询：Offer 列表 + 当前订阅", [
         "不下单、不拉起收银台，只是看一眼",
@@ -248,10 +225,10 @@ def stage_inspect():
     # The child prints the outcome from its own query, including partial results.
     if rc != 0:
         print("  [!] 查询失败。常见原因：")
-        print("      - 模拟器没装 Google One，或没登录目标账号")
-        print("      - MuMu 没开 ROOT / frida-server 被杀软拦了")
+        print("      - 手机没装 Google One，或没登录目标账号")
+        print("      - 手机没开 ROOT / frida-server 没在跑")
         print("      - Play 商店版本太旧，拿不到 Billing 9.1.0 的 Offer")
-        print("      先跑 01_环境自检与修复.bat 看是哪一项没过。")
+        print("      先跑本文件 --stage selftest 做离线自检，再检查设备与 frida-server。")
     return rc
 
 
@@ -322,14 +299,14 @@ def run_stage(stage):
             print("  [OK] 三个阶段都回查并保存完成。")
             print("       最后去 Play 订阅页确认：下次付款金额只包含 Ultra。")
         elif stage == "initial":
-            print("  [OK] 第一步完成。下一步：05_第二步_换成Ultra.bat，用同一个别名 %s。" % alias)
+            print("  [OK] 第一步完成。下一步：python plan_a_launcher.py --stage add-ultra，用同一个别名 %s。" % alias)
         elif stage == "add-ultra":
-            print("  [OK] 第二步完成。下一步：06_第三步_去掉30GB只留Ultra.bat，用同一个别名 %s。" % alias)
+            print("  [OK] 第二步完成。下一步：python plan_a_launcher.py --stage strip-base，用同一个别名 %s。" % alias)
         elif stage == "strip-base":
             print("  [OK] 第三步完成，这个账号的 Plan A 全流程结束。")
     elif rc == 2:
         print("  [!] 你在收银台没有输入 y，主动停止了。")
-        print("      已经买完的部分已经记录，可以接着用 05 / 06 续跑，别名仍是 %s。" % alias)
+        print("      已经买完的部分已经记录，可以接着用 --stage add-ultra / strip-base 续跑，别名仍是 %s。" % alias)
     else:
         print("  [!] 退出码 %d，没有回查到符合本阶段的新订单，不会进入下一步。" % rc)
         if stage == "strip-base":
@@ -340,8 +317,6 @@ def run_stage(stage):
 
 
 STAGES = {
-    "menu": stage_menu,
-    "envcheck": stage_envcheck,
     "inspect": stage_inspect,
     "auto": lambda: run_stage("auto"),
     "initial": lambda: run_stage("initial"),
@@ -349,7 +324,6 @@ STAGES = {
     "strip-base": lambda: run_stage("strip-base"),
     "selftest": stage_selftest,
     "cleanup": stage_cleanup,
-    "docs": stage_docs,
 }
 
 

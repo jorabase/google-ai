@@ -518,7 +518,13 @@ def command_for_step(step: int, repo: Path, shell: str | None = None,
         if account or device:
             raise ValueError("Both a verified account and device are required for a paid step")
         return cmd
-    if sys.platform in ("darwin", "linux") and shell is None:
+    # POSIX hosts never fall through to the PowerShell bridge below, even
+    # when a caller passes an explicit shell: Linux (including on-device)
+    # and macOS always use macos_runner.py. Previously the branch required
+    # ``shell is None``, so an explicit shell= on Linux reached the
+    # PowerShell branch. (PC-less Step 4; the only production caller,
+    # tui.py run_stage, never passes shell.)
+    if sys.platform in ("darwin", "linux"):
         bridge = repo / "macos_runner.py"
         if not bridge.is_file():
             raise FileNotFoundError("macos_runner.py is missing")

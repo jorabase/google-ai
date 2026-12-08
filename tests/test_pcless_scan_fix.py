@@ -356,10 +356,13 @@ class LauncherScriptTests(unittest.TestCase):
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
             self.assertIn("OK", result.stdout)
 
-    def test_arg_parsing_keeps_dry_run_and_script(self):
-        # The launcher-only flags are parsed out of "$@", but --dry-run
-        # must ALSO reach the toolkit script (eplus.py prints commands
-        # instead of running them) and --script selects the script.
+    def test_arg_parsing_consumes_launcher_flags(self):
+        # Launcher-only flags (--on-device, --script) are consumed, and
+        # eplus.py-only flags (--dry-run, --read-only) reach the script
+        # ONLY when it is eplus.py: pro_trial_stack.py rejects them in
+        # argparse ("unrecognized arguments") and would crash. Before
+        # this fix --on-device leaked through and the scan died with
+        # "pro_trial_stack.py: error: unrecognized arguments: --on-device".
         text = (ROOT / "run-termux.sh").read_text(encoding="utf-8")
         lines = text.splitlines(keepends=True)
         start = next(i for i, line in enumerate(lines)
@@ -370,19 +373,49 @@ class LauncherScriptTests(unittest.TestCase):
         sq = re.search(r"(?ms)^_sq\(\) \{(.*?)^\}", text).group(0)
         with tempfile.TemporaryDirectory() as tmp:
             helper = Path(tmp) / "parse.sh"
-            helper.write_text(sq + "\n" + parse +
+            helper.write_text(sq + "\nSCRIPT=\"eplus.py\"\n" + parse +
                 "[ \"$SCRIPT\" = \"pro_trial_stack.py\" ] || exit 1\n"
                 "[ \"$STAGE_ARGS\" = \"--dry-run\" ] || exit 2\n"
-                "[ \"$#\" = 7 ] || exit 3\n"
-                "[ \"$1\" = \"--on-device\" ] || exit 4\n"
-                "[ \"$2\" = \"--dry-run\" ] || exit 5\n"
-                "[ \"$3\" = \"--scan\" ] || exit 6\n"
-                "[ \"$7\" = \"olidmounshi@gmail.com\" ] || exit 7\n"
+                "[ \"$#\" = 5 ] || exit 3\n"
+                "[ \"$1\" = \"--scan\" ] || exit 4\n"
+                "[ \"$2\" = \"--serial\" ] || exit 5\n"
+                "[ \"$3\" = \"local\" ] || exit 6\n"
+                "[ \"$4\" = \"--account\" ] || exit 7\n"
+                "[ \"$5\" = \"olidmounshi@gmail.com\" ] || exit 8\n"
                 "echo OK\n", encoding="utf-8")
             result = subprocess.run(
                 ["sh", str(helper), "--on-device", "--dry-run",
+                 "--read-only",
                  "--script", "pro_trial_stack.py", "--scan", "--serial",
                  "local", "--account", "olidmounshi@gmail.com"],
+                capture_output=True, text=True, timeout=30)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertIn("OK", result.stdout)
+
+    def test_arg_parsing_forwards_eplus_flags_to_eplus(self):
+        # Same launcher flags, but with the default script (eplus.py):
+        # --dry-run and --read-only ARE forwarded (eplus.py accepts
+        # them), while --on-device is still consumed.
+        text = (ROOT / "run-termux.sh").read_text(encoding="utf-8")
+        lines = text.splitlines(keepends=True)
+        start = next(i for i, line in enumerate(lines)
+                     if line.startswith('STAGE_ARGS=""'))
+        end = next(i for i, line in enumerate(lines)
+                   if line.startswith('eval "set -- '))
+        parse = "".join(lines[start:end + 1])
+        sq = re.search(r"(?ms)^_sq\(\) \{(.*?)^\}", text).group(0)
+        with tempfile.TemporaryDirectory() as tmp:
+            helper = Path(tmp) / "parse.sh"
+            helper.write_text(sq + "\nSCRIPT=\"eplus.py\"\n" + parse +
+                "[ \"$SCRIPT\" = \"eplus.py\" ] || exit 1\n"
+                "[ \"$STAGE_ARGS\" = \"--dry-run\" ] || exit 2\n"
+                "[ \"$#\" = 2 ] || exit 3\n"
+                "[ \"$1\" = \"--dry-run\" ] || exit 4\n"
+                "[ \"$2\" = \"--read-only\" ] || exit 5\n"
+                "echo OK\n", encoding="utf-8")
+            result = subprocess.run(
+                ["sh", str(helper), "--on-device", "--dry-run",
+                 "--read-only"],
                 capture_output=True, text=True, timeout=30)
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
             self.assertIn("OK", result.stdout)

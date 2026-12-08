@@ -48,16 +48,36 @@ _host_root_available() {
 
 # Parse launcher-only flags out of "$@"; the rest is rebuilt into "$@"
 # and passed through to the toolkit script inside proot.
+# Consumed here, never forwarded to the script:
+#   --on-device    on-device mode (already selected by EPLUS_ON_DEVICE=1,
+#                  exported in the Termux branch below; eplus.py would
+#                  set the same variable from the flag).
+#   --script <file>  selects the toolkit script (default eplus.py).
+# eplus.py-only flags (--dry-run, --read-only) are forwarded ONLY when
+# the selected script is eplus.py: other toolkit scripts (e.g.
+# pro_trial_stack.py) reject them in argparse ("unrecognized arguments")
+# and crash. They are collected in _eplus_only and appended below.
 STAGE_ARGS=""
 _rest=""
+_eplus_only=""
 while [ $# -gt 0 ]; do
     case "$1" in
+        --on-device)
+            # Launcher-only: drop it.
+            shift
+            ;;
         --dry-run)
-            # Launcher flag AND script flag: staging honours it, and
+            # Launcher flag AND eplus.py flag: staging honours it, and
             # eplus.py must still receive it (it prints the on-device
             # commands without running them).
             STAGE_ARGS="--dry-run"
-            _rest="$_rest $(_sq "$1")"
+            _eplus_only="$_eplus_only $(_sq "$1")"
+            shift
+            ;;
+        --read-only)
+            # eplus.py-only flag (read-only is its default); other
+            # toolkit scripts reject it in argparse.
+            _eplus_only="$_eplus_only $(_sq "$1")"
             shift
             ;;
         --script)
@@ -74,6 +94,10 @@ while [ $# -gt 0 ]; do
             ;;
     esac
 done
+# eplus.py-only flags reach the script only when it is eplus.py.
+if [ "$SCRIPT" = "eplus.py" ]; then
+    _rest="$_rest $_eplus_only"
+fi
 # shellcheck disable=SC2086
 eval "set -- $_rest"
 

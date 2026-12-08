@@ -34,9 +34,16 @@ _sq() {
 # and sets NO_NEW_PRIVS, so setuid elevation is impossible inside proot)
 # and Android system commands that need real root (am force-stop,
 # uiautomator dump, dumpsys, input) fail even with /system/bin paths.
+# The probe uses the ABSOLUTE proot-distro path under su: Android root's
+# $PATH does not include Termux's usr/bin, so a bare `proot-distro`
+# lookup under su can fail even though the probe below (which tested a
+# different invocation) once passed. The probe must test exactly what
+# the launcher will run.
 _host_root_available() {
     command -v su >/dev/null 2>&1 || return 1
-    su -c "proot-distro login ubuntu -- true" >/dev/null 2>&1
+    _pd=/data/data/com.termux/files/usr/bin/proot-distro
+    [ -x "$_pd" ] || _pd=proot-distro
+    su -c "$_pd login ubuntu -- true" >/dev/null 2>&1
 }
 
 # Parse launcher-only flags out of "$@"; the rest is rebuilt into "$@"
@@ -99,7 +106,15 @@ if is_termux; then
     # if staging fails, ultra0.py will report the precise fix when the
     # module is needed.
     # (--dry-run was already parsed out of "$@" above, into STAGE_ARGS.)
-    if [ -f "$SCRIPT_DIR/scripts/stage-module-host.sh" ]; then
+    # A user-asserted EPLUS_MODULES_STAGED=1 means the modules are
+    # already on the host (e.g. manually copied with `su -c cp`): skip
+    # staging entirely and pass the flag through into the guest, so the
+    # launcher never re-fails a staging check the user already bypassed.
+    if [ "${EPLUS_MODULES_STAGED:-}" = "1" ]; then
+        echo "note: EPLUS_MODULES_STAGED=1 is set; skipping host-side module staging."
+        echo "The billing modules are assumed to be already on the Android host."
+        STAGING_OK=1
+    elif [ -f "$SCRIPT_DIR/scripts/stage-module-host.sh" ]; then
         if sh "$SCRIPT_DIR/scripts/stage-module-host.sh" $STAGE_ARGS; then
             if [ -z "$STAGE_ARGS" ]; then
                 STAGING_OK=1
@@ -137,7 +152,14 @@ if command -v proot-distro >/dev/null 2>&1; then
         # and sets NO_NEW_PRIVS, so setuid elevation is impossible
         # inside proot).
         echo "Root available: launching proot as real Android root (su)."
-        _su_cmd="sh $(_sq "$SCRIPT_DIR/scripts/enter-proot.sh") $(_sq "$SCRIPT_DIR") $(_sq "$STAGING_OK") $(_sq "$SCRIPT")"
+        # Absolute Termux sh: under su the shell is Android root, whose
+        # $PATH has no Termux usr/bin — a bare `sh` resolves to
+        # /system/bin/sh (mksh), which is fine for POSIX but differs
+        # from the Termux sh the unprivileged path uses. Prefer the
+        # Termux sh; fall back to bare `sh` if it is ever missing.
+        _termux_sh=/data/data/com.termux/files/usr/bin/sh
+        [ -x "$_termux_sh" ] || _termux_sh=sh
+        _su_cmd="$_termux_sh $(_sq "$SCRIPT_DIR/scripts/enter-proot.sh") $(_sq "$SCRIPT_DIR") $(_sq "$STAGING_OK") $(_sq "$SCRIPT")"
         for _a in "$@"; do
             _su_cmd="$_su_cmd $(_sq "$_a")"
         done

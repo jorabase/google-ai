@@ -13,12 +13,22 @@
 # cookies, or card details.
 set -eu
 
+# Termux binaries must resolve even when this script is launched under
+# host `su -c`: Android root's $PATH does not include Termux's
+# /data/data/com.termux/files/usr/bin, so a bare `proot-distro` fails
+# with "proot-distro: inaccessible or not found" (run-termux.sh's root
+# probe passed because it tested a different invocation). Export the
+# Termux PATH first, and use the absolute proot-distro path below.
+export PATH="/data/data/com.termux/files/usr/bin:$PATH"
+PROOT_DISTRO=/data/data/com.termux/files/usr/bin/proot-distro
+[ -x "$PROOT_DISTRO" ] || PROOT_DISTRO=proot-distro
+
 REPO_DIR=$1
 STAGING_OK=$2
 SCRIPT=$3
 shift 3
 
-proot-distro login ubuntu -- bash -c '
+"$PROOT_DISTRO" login ubuntu -- bash -c '
     set -eu
     export EPLUS_ON_DEVICE=1
     export EPLUS_IN_PROOT=1

@@ -316,7 +316,13 @@ class LauncherScriptTests(unittest.TestCase):
 
     def test_enter_proot_script(self):
         text = (ROOT / "scripts/enter-proot.sh").read_text(encoding="utf-8")
-        self.assertIn("proot-distro login ubuntu", text)
+        # Absolute Termux path (bare `proot-distro` is not on Android
+        # root's PATH under su); see tests/test_pcless_launcher_fix.py.
+        self.assertIn("/data/data/com.termux/files/usr/bin/proot-distro",
+                      text)
+        self.assertIn('"$PROOT_DISTRO" login ubuntu', text)
+        self.assertIn('export PATH="/data/data/com.termux/files/usr/bin:$PATH"',
+                      text)
         self.assertIn("EPLUS_ON_DEVICE=1", text)
         self.assertIn("EPLUS_IN_PROOT=1", text)
         self.assertIn("EPLUS_MODULES_STAGED=1", text)

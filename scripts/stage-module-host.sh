@@ -24,9 +24,11 @@
 # ultra0.list_plan_a_catalog uses. Same source file, both names.)
 #
 # Idempotent: a module whose host copy already matches the local source
-# (size, and SHA-256 when sha256sum is available) is skipped. After
-# copying, the host file is verified with `su -c 'ls -l ...'` and the
-# script fails loudly if it is not visible from the host.
+# (size, and SHA-256 when sha256sum is available under su) is skipped.
+# When no hash tool exists under su, verification falls back to size
+# only and says so. After copying, the host file is verified with
+# `su -c 'ls -l ...'` and the script fails loudly if it is not visible
+# from the host.
 #
 # Marker files: <repo>/.staged/<name>.staged (name/size/sha256). The repo
 # dir in Termux home is shared with the proot guest, so ultra0.py can
@@ -108,17 +110,40 @@ write_marker() {
     } > "$_marker"
 }
 
-# True when the host file already matches (size, and sha256 if available).
-# Never fails the script: an unreadable host file just means "not staged".
+# True when the host file already matches (size, and SHA-256 when a hash
+# tool is available under su). Never fails the script: an unreadable
+# host file just means "not staged".
+#
+# The size/hash checks run UNDER su, so their tools must be resolved
+# there: Android root's $PATH has no Termux usr/bin, and a hash tool
+# must be probed under su — checking `command -v sha256sum` in the
+# Termux shell (as before) is not enough, because sha256sum may be
+# absent from the root shell even when it exists in Termux. A
+# missing/unusable tool is NOT a content mismatch: it falls back to
+# size-only verification with a printed note, instead of failing the
+# whole staging right after a fresh copy of the same bytes.
 host_matches() {
     _target=$1; _size=$2; _sha=$3
-    _h_size=$(su -c "stat -c %s $_target" 2>/dev/null || true)
-    [ -n "$_h_size" ] || return 1
+    # Size: toybox stat first (absolute, then bare), then wc -c as a
+    # fallback. Keep only digits so a stray su banner cannot corrupt it.
+    _h_size=$(su -c "/system/bin/stat -c %s $_target 2>/dev/null || stat -c %s $_target 2>/dev/null || /system/bin/wc -c < $_target 2>/dev/null || wc -c < $_target 2>/dev/null" 2>/dev/null | tr -dc '0-9' || true)
+    case "$_h_size" in
+        '') return 1 ;;
+    esac
     [ "$_h_size" = "$_size" ] || return 1
-    if [ -n "$_sha" ] && command -v sha256sum >/dev/null 2>&1; then
-        _h_sha=$(su -c "sha256sum $_target" 2>/dev/null | cut -d' ' -f1 || true)
-        [ -n "$_h_sha" ] || return 1
-        [ "$_h_sha" = "$_sha" ] || return 1
+    if [ -n "$_sha" ]; then
+        _h_sha=$(su -c "/system/bin/sha256sum $_target 2>/dev/null || sha256sum $_target 2>/dev/null" 2>/dev/null | cut -d' ' -f1 || true)
+        case "$_h_sha" in
+            '')
+                echo "note: sha256sum is not available under su; verifying $_target by size only"
+                ;;
+            *[!0-9a-f]*)
+                echo "note: could not read a hash for $_target under su; verifying by size only"
+                ;;
+            *)
+                [ "$_h_sha" = "$_sha" ] || return 1
+                ;;
+        esac
     fi
     return 0
 }

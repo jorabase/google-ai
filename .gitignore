@@ -19,6 +19,7 @@ config.local.*
 # Subscription queries, device logs, and other private runtime output
 ultra0-report/
 multiline-ultra-report/
+.staged/
 reports/
 logs/
 screenshots/

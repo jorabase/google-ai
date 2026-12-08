@@ -12,6 +12,10 @@
 set -eu
 
 SCRIPT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+# 1 when the billing modules were staged onto the Android host by
+# scripts/stage-module-host.sh below (Termux branch only); passed into
+# proot so ultra0.py can trust the host-staged markers.
+STAGING_OK=0
 
 is_termux() {
     case "${PREFIX:-}" in
@@ -34,6 +38,32 @@ if is_termux; then
         echo "pkg not found; cannot install python/git/android-tools automatically."
         echo "Install them yourself, then re-run this script."
     fi
+
+    # Stage the billing module APKs onto the Android host with real su.
+    # This MUST happen here, in Termux outside proot: inside proot the
+    # guest /data/local/tmp is the Ubuntu rootfs's own directory, not the
+    # host's, so no push from inside proot can ever reach it. Best-effort:
+    # if staging fails, ultra0.py will report the precise fix when the
+    # module is needed.
+    STAGE_ARGS=""
+    for _arg in "$@"; do
+        if [ "$_arg" = "--dry-run" ]; then
+            STAGE_ARGS="--dry-run"
+        fi
+    done
+    if [ -f "$SCRIPT_DIR/scripts/stage-module-host.sh" ]; then
+        if sh "$SCRIPT_DIR/scripts/stage-module-host.sh" $STAGE_ARGS; then
+            if [ -z "$STAGE_ARGS" ]; then
+                STAGING_OK=1
+            fi
+        else
+            echo "WARNING: host-side module staging failed (see above); continuing."
+            echo "If ultra0.py later reports the billing module is not staged, run in Termux:"
+            echo "  sh $SCRIPT_DIR/scripts/stage-module-host.sh"
+        fi
+    else
+        echo "WARNING: scripts/stage-module-host.sh not found; billing module staging skipped."
+    fi
 else
     echo "Not running under Termux/Android."
     if ! command -v python3 >/dev/null 2>&1; then
@@ -53,8 +83,12 @@ if command -v proot-distro >/dev/null 2>&1; then
     proot-distro login ubuntu -- bash -c '
         set -eu
         export EPLUS_ON_DEVICE=1
+        export EPLUS_IN_PROOT=1
         cd "$1"
-        shift
+        if [ "$2" = 1 ]; then
+            export EPLUS_MODULES_STAGED=1
+        fi
+        shift 2
         if ! command -v python3 >/dev/null 2>&1 || ! python3 -m venv --help >/dev/null 2>&1; then
             echo "Installing python3-venv and python3-pip in proot Ubuntu..."
             apt install -y python3-venv python3-pip
@@ -69,7 +103,7 @@ if command -v proot-distro >/dev/null 2>&1; then
             . .venv/bin/activate
         fi
         exec python3 eplus.py "$@"
-    ' _ "$SCRIPT_DIR" "$@"
+    ' _ "$SCRIPT_DIR" "$STAGING_OK" "$@"
     exit $?
 fi
 

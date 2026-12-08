@@ -107,44 +107,50 @@ class LocalTransportTests(unittest.TestCase):
         self.assertTrue(result.stdout.startswith("List of devices attached"))
 
     def test_shell_runs_through_su(self):
-        with patch.object(transport.subprocess, "run",
-                          return_value=_completed([], 0, "uid=0(root)")) as run:
-            result = LocalTransport().shell("id")
-        argv = run.call_args.args[0]
-        self.assertEqual(argv[0], "su")
-        self.assertEqual(argv[1], "-c")
-        self.assertIn("id", argv[2])
+        with patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("EPLUS_LOCAL_SHELL", None)
+            with patch.object(transport.subprocess, "run",
+                              return_value=_completed([], 0, "uid=0(root)")) as run:
+                result = LocalTransport().shell("id")
+        self.assertEqual(run.call_args.args[0], ["su", "-c", "id"])
         self.assertEqual(result.stdout, "uid=0(root)")
 
-    def test_shell_uses_default_system_shell(self):
+    def test_shell_uses_plain_su_form_without_shell_override(self):
         with patch.dict(os.environ, {}, clear=False):
             os.environ.pop("EPLUS_LOCAL_SHELL", None)
             with patch.object(transport.subprocess, "run",
                               return_value=_completed([])) as run:
                 LocalTransport().shell("id")
-        self.assertIn("/system/bin/sh", run.call_args.args[0][2])
+        self.assertEqual(run.call_args.args[0], ["su", "-c", "id"])
+        self.assertNotIn("/system/bin/sh", run.call_args.args[0][2])
 
     def test_shell_honours_local_shell_override(self):
         with patch.dict(os.environ, {"EPLUS_LOCAL_SHELL": "/bin/bash"}):
             with patch.object(transport.subprocess, "run",
                               return_value=_completed([])) as run:
                 LocalTransport().shell("id")
-        self.assertIn("/bin/bash", run.call_args.args[0][2])
+        self.assertEqual(run.call_args.args[0],
+                         ["su", "-c", "/bin/bash -c id"])
         self.assertNotIn("/system/bin/sh", run.call_args.args[0][2])
 
     def test_push_pull_map_to_cp(self):
-        with patch.object(transport.subprocess, "run",
-                          return_value=_completed([])) as run:
-            LocalTransport().push("/tmp/a.apk", "/data/local/tmp/a.apk")
-            command = run.call_args.args[0][2]
-            self.assertIn("cp", command)
-            self.assertIn("/tmp/a.apk", command)
-            self.assertIn("/data/local/tmp/a.apk", command)
-            self.assertNotIn("adb", command)
-            LocalTransport().pull("/data/x", "/tmp/x")
-            command = run.call_args.args[0][2]
-            self.assertIn("cp", command)
-            self.assertIn("/data/x", command)
+        # Not under proot: the host-path guard only refuses inside proot.
+        env = {k: v for k, v in os.environ.items()
+               if not k.startswith("PROOT_")}
+        env.pop("EPLUS_IN_PROOT", None)
+        with patch.dict(os.environ, env, clear=True):
+            with patch.object(transport.subprocess, "run",
+                              return_value=_completed([])) as run:
+                LocalTransport().push("/tmp/a.apk", "/data/local/tmp/a.apk")
+                command = run.call_args.args[0][2]
+                self.assertIn("cp", command)
+                self.assertIn("/tmp/a.apk", command)
+                self.assertIn("/data/local/tmp/a.apk", command)
+                self.assertNotIn("adb", command)
+                LocalTransport().pull("/data/x", "/tmp/x")
+                command = run.call_args.args[0][2]
+                self.assertIn("cp", command)
+                self.assertIn("/data/x", command)
 
     def test_forward_root_connect_are_no_ops(self):
         local = LocalTransport()

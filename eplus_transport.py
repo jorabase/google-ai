@@ -22,9 +22,45 @@ from __future__ import annotations
 import os
 import shlex
 import subprocess
+from pathlib import Path
 
 LOCAL_SERIAL = "local"
-DEFAULT_LOCAL_SHELL = "/system/bin/sh"
+
+# Android host paths that do not exist inside the proot guest rootfs.
+# A copy to one of these from inside proot silently lands in the guest
+# rootfs instead of on the host — see is_proot() / _is_host_only_path().
+HOST_PATH_PREFIXES = ("/data/", "/system/", "/sdcard/", "/storage/", "/mnt/")
+# The one /data subtree shared with the guest: proot-distro bind-mounts
+# Termux home, so copies there really land on the host.
+TERMUX_HOME_PREFIX = "/data/data/com.termux/files/home"
+
+
+def is_proot() -> bool:
+    """True when running inside a proot guest (e.g. Ubuntu via proot-distro).
+
+    run-termux.sh sets EPLUS_IN_PROOT=1 deterministically; proot itself
+    exposes PROOT_* variables; a mountinfo entry mentioning proot covers
+    a plain proot call. Inside proot, ``su`` is the guest Ubuntu su and
+    uid 0 is faked — real Android root is only available outside proot.
+    """
+    if os.environ.get("EPLUS_IN_PROOT") == "1":
+        return True
+    if any(key.startswith("PROOT_") for key in os.environ):
+        return True
+    try:
+        mountinfo = Path("/proc/self/mountinfo").read_text(
+            encoding="utf-8", errors="replace")
+    except OSError:
+        return False
+    return "proot" in mountinfo
+
+
+def _is_host_only_path(path) -> bool:
+    """True for an Android host path the proot guest cannot reach."""
+    text = str(path)
+    if text == TERMUX_HOME_PREFIX or text.startswith(TERMUX_HOME_PREFIX + "/"):
+        return False
+    return text.startswith(HOST_PATH_PREFIXES)
 
 
 def on_device_mode() -> bool:
@@ -107,20 +143,32 @@ class LocalTransport:
     """On-device transport: root shell + ``cp``; no ADB link exists.
 
     ``shell(cmd)`` is the single choke point: every on-device command runs
-    as root through ``su -c`` using the configured shell binary
-    (``$EPLUS_LOCAL_SHELL``, default ``/system/bin/sh``).
+    as root through plain ``su -c '<cmd>'`` (``$EPLUS_LOCAL_SHELL``, when
+    set, wraps it as ``su -c '<shell> -c <cmd>'``). Copies to Android
+    host paths (``/data/...``, ``/system/...``, ...) are refused under
+    proot: the guest rootfs is not the host, so they would silently land
+    in the wrong place — stage such files from Termux instead
+    (``scripts/stage-module-host.sh``).
     """
 
     def __init__(self, serial=LOCAL_SERIAL):
         self.serial = serial
 
-    def _shell_binary(self):
-        return os.environ.get("EPLUS_LOCAL_SHELL") or DEFAULT_LOCAL_SHELL
-
     def shell(self, cmd, timeout=60):
-        """Run ``cmd`` as root: ``su -c '<shell> -c <cmd>'``."""
-        shell = self._shell_binary()
-        argv = ["su", "-c", "%s -c %s" % (shlex.quote(shell), shlex.quote(cmd))]
+        """Run ``cmd`` as root: ``su -c '<cmd>'``.
+
+        The plain form is the default: the old nested
+        ``su -c '<shell> -c <cmd>'`` wrapper is fragile quoting on some
+        su implementations. When $EPLUS_LOCAL_SHELL is set, the command
+        is wrapped as ``su -c '<shell> -c <cmd>'`` so a specific shell
+        binary is still honoured.
+        """
+        shell = os.environ.get("EPLUS_LOCAL_SHELL")
+        if shell:
+            payload = "%s -c %s" % (shlex.quote(shell), shlex.quote(cmd))
+        else:
+            payload = cmd
+        argv = ["su", "-c", payload]
         return subprocess.run(
             argv, capture_output=True, text=True,
             errors="replace", timeout=timeout,
@@ -163,14 +211,41 @@ class LocalTransport:
             "Unsupported adb subcommand on-device: %r "
             "(no ADB link exists on the phone itself)" % subcommand)
 
+    def _host_path_refusal(self, op, src, dst):
+        """Failed result for a host-path copy refused under proot.
+
+        Returning a failure (instead of running the guest ``cp``) keeps
+        callers from believing the file reached the Android host.
+        """
+        target = dst if op == "push" else src
+        return _completed(
+            [op, str(src), str(dst)], 1, "",
+            "Refusing %s to %s from inside proot: the guest path is not "
+            "the Android host path (proot fake root; guest /data is not "
+            "the host /data). Stage the file from Termux (outside proot) "
+            "with scripts/stage-module-host.sh instead."
+            % (op, target))
+
     def push(self, src, dst, timeout=120):
-        """Copy a file on-device (``adb push`` replacement)."""
+        """Copy a file on-device (``adb push`` replacement).
+
+        Under proot, a copy to an Android host path would silently land
+        in the guest rootfs instead of on the host — refuse it.
+        """
+        if is_proot() and _is_host_only_path(dst):
+            return self._host_path_refusal("push", src, dst)
         return self.shell("cp %s %s" % (shlex.quote(str(src)),
                                          shlex.quote(str(dst))),
                           timeout=timeout)
 
     def pull(self, src, dst, timeout=120):
-        """Copy a file on-device (``adb pull`` replacement)."""
+        """Copy a file on-device (``adb pull`` replacement).
+
+        Under proot, a copy from an Android host path would silently read
+        the guest rootfs instead of the host — refuse it.
+        """
+        if is_proot() and _is_host_only_path(src):
+            return self._host_path_refusal("pull", src, dst)
         return self.shell("cp %s %s" % (shlex.quote(str(src)),
                                          shlex.quote(str(dst))),
                           timeout=timeout)

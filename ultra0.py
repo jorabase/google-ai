@@ -97,6 +97,19 @@ GMS = "com.google.android.gms"
 PRODUCT = "g1.play.20tb"                            # Ultra 5x / 20TB
 OFFER = "eft-12month"                               # Historical promotional offer ID
 MODULE_REMOTE = "/data/local/tmp/module_521.apk"
+# Host-staged billing-module markers (PC-less Step 5). The host staging
+# script (scripts/stage-module-host.sh, run in Termux with real su) writes
+# one marker per module under <repo>/.staged/ recording name/size/sha256.
+# The repo dir in Termux home is shared with the proot guest, so this is
+# the only trustworthy on-device presence signal: a guest-side
+# `test -f /data/local/tmp/...` cannot see the host file at all.
+HOST_STAGED_DIRNAME = ".staged"
+HOST_STAGE_HELP = (
+    "Billing module not staged on the Android host. Inside proot the push "
+    "cannot reach /data/local/tmp (proot fake root; guest /data is not the "
+    "host /data). In Termux (outside proot) run: "
+    "sh ./scripts/stage-module-host.sh — then re-run."
+)
 FRIDA_REMOTE = "/data/local/tmp/frida-server"
 FRIDA_REQUIRED = "17.31.0"
 FRIDA_PORT = 27042  # frida-server listens on localhost only, on-device and on PC.
@@ -464,9 +477,68 @@ def ensure_vending(*, retry_startup: bool = False, restart: bool = False) -> boo
     return False
 
 
+def _staged_dir():
+    """Directory holding host-staged module markers (overridable for tests)."""
+    override = os.environ.get("EPLUS_STAGED_DIR")
+    if override:
+        return Path(override)
+    return Path(__file__).resolve().parent / HOST_STAGED_DIRNAME
+
+
+def _host_staged_marker(remote_path):
+    """Parse the host-staged marker for ``remote_path``; None if absent."""
+    marker = _staged_dir() / (Path(remote_path).name + ".staged")
+    try:
+        text = marker.read_text(encoding="utf-8")
+    except OSError:
+        return None
+    data = {}
+    for line in text.splitlines():
+        if "=" in line:
+            key, value = line.split("=", 1)
+            data[key.strip()] = value.strip()
+    if data.get("name") != Path(remote_path).name:
+        return None
+    return data
+
+
+def _module_host_staged(remote_path, local_source=None):
+    """True when the module was staged onto the Android host.
+
+    Trusts, in order: the EPLUS_MODULES_STAGED=1 flag set by run-termux.sh
+    after successful staging, then the marker file written by
+    scripts/stage-module-host.sh. When the local source is available its
+    size/sha256 are compared against the marker; a mismatch means "not
+    staged", so the push is attempted (and fails with the precise error).
+    """
+    if os.environ.get("EPLUS_MODULES_STAGED") == "1":
+        return True
+    marker = _host_staged_marker(remote_path)
+    if marker is None:
+        return False
+    try:
+        if local_source is None:
+            blob = base64.b64decode(MODULE_B64)
+        else:
+            blob = Path(local_source).read_bytes()
+    except Exception:
+        return True
+    if marker.get("sha256") and marker["sha256"] != hashlib.sha256(blob).hexdigest():
+        return False
+    if marker.get("size") and marker["size"] != str(len(blob)):
+        return False
+    return True
+
+
 def ensure_module_apk(local_source=None, remote_path=MODULE_REMOTE):
     """Install the module and normalize permissions even on existing copies."""
     try:
+        if on_device_mode() and _module_host_staged(remote_path, local_source):
+            # Already on the host at remote_path with mode 644 (the host
+            # script set it). Skip the push and the guest-side chmod: the
+            # guest cannot see /data/local/tmp on the host at all.
+            ok("Billing module already staged on the Android host")
+            return
         path = shlex.quote(remote_path)
         # Reject links (including dangling ones) and non-regular files before
         # any push or permission change. Do not remove an unexpected path.
@@ -503,7 +575,10 @@ def ensure_module_apk(local_source=None, remote_path=MODULE_REMOTE):
             raise RuntimeError("Permission change not confirmed")
     except (OSError, RuntimeError, subprocess.TimeoutExpired):
         print("EPLUS_ISSUE:billing_module_setup_failed", flush=True)
-        warn("Billing module setup failed. Check authorized Android access and file permissions.")
+        if on_device_mode():
+            warn(HOST_STAGE_HELP)
+        else:
+            warn("Billing module setup failed. Check authorized Android access and file permissions.")
         raise RuntimeError("Billing module setup failed") from None
     ok("Billing module is already installed" if existing else "Billing module installed")
 

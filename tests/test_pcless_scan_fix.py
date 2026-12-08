@@ -230,7 +230,9 @@ class UICaptureDiagnosticsTests(unittest.TestCase):
     def _fake_transport(self, dump_result):
         class FakeTransport:
             def run(self, argv, timeout=60):
-                if argv[1:2] == ["uiautomator"]:
+                if argv[1:4] == ["/system/bin/timeout",
+                                str(ultra0.ANDROID_CMD_TIMEOUT_S),
+                                "/system/bin/uiautomator"]:
                     return subprocess.CompletedProcess(
                         argv, dump_result[0], dump_result[1], dump_result[2])
                 return subprocess.CompletedProcess(argv, 0, "", "")
@@ -288,12 +290,53 @@ class UICaptureDiagnosticsTests(unittest.TestCase):
         self.assertIn("[account hidden]", err)
         self.assertNotIn("private@example.com", err)
 
+    def test_dump_timeout_reports_clear_error_and_returns_empty(self):
+        # Exit 124 = the Android `timeout` utility killed a hung dump.
+        # The capture must say so plainly and return "" (ui_xml retries
+        # once, then fails closed) instead of hanging the terminal.
+        fake = self._fake_transport((124, "", ""))
+        with patch.dict(os.environ, {"EPLUS_ON_DEVICE": "1"}):
+            with patch.object(ultra0, "get_transport", return_value=fake):
+                buf = io.StringIO()
+                with redirect_stderr(buf):
+                    self.assertEqual(ultra0._capture_ui_once(), "")
+        err = buf.getvalue()
+        self.assertIn("timed out after 10s", err)
+        self.assertIn("uiautomator dump hung", err)
+        self.assertNotIn("diagnostic omitted", err)
+
+    def test_dump_command_uses_absolute_timeout_paths(self):
+        # The wrap must use absolute /system/bin paths: the proot guest's
+        # PATH has no /system/bin, and android_cmd() only rewrites the
+        # first word of a segment, so a bare `timeout 10 uiautomator ...`
+        # would fail with 127 instead of running.
+        seen = []
+
+        class FakeTransport:
+            def run(self, argv, timeout=60):
+                seen.append(list(argv))
+                return subprocess.CompletedProcess(argv, 0, "", "")
+
+        with patch.dict(os.environ, {"EPLUS_ON_DEVICE": "1"}):
+            with patch.object(ultra0, "get_transport", return_value=FakeTransport()):
+                buf = io.StringIO()
+                with redirect_stderr(buf):
+                    ultra0._capture_ui_once()
+        dump = seen[0]
+        self.assertEqual(dump[0], "shell")
+        self.assertEqual(dump[1:4], ["/system/bin/timeout", "10",
+                                     "/system/bin/uiautomator"])
+        self.assertEqual(dump[4], "dump")
+        self.assertRegex(dump[5], r"^/sdcard/eplus-ui-[0-9a-f]{32}\.xml$")
+
     def test_successful_dump_still_parses(self):
         xml = ('<?xml version="1.0" encoding="UTF-8"?>'
                '<hierarchy rotation="0"><node text="x" bounds="[0,0][10,10]"/></hierarchy>')
         class FakeTransport:
             def run(self, argv, timeout=60):
-                if argv[1:2] == ["uiautomator"]:
+                if argv[1:4] == ["/system/bin/timeout",
+                                str(ultra0.ANDROID_CMD_TIMEOUT_S),
+                                "/system/bin/uiautomator"]:
                     return subprocess.CompletedProcess(argv, 0, "", "")
                 if argv[1:2] == ["cat"]:
                     return subprocess.CompletedProcess(argv, 0, xml, "")
@@ -303,6 +346,40 @@ class UICaptureDiagnosticsTests(unittest.TestCase):
                 buf = io.StringIO()
                 with redirect_stderr(buf):
                     self.assertEqual(ultra0._capture_ui_once(), xml)
+
+
+class ForceStopTimeoutTests(unittest.TestCase):
+    def test_force_stop_uses_shell_timeout(self):
+        # _force_stop must wrap `am` in the Android `timeout` utility
+        # (absolute paths) so a hung force-stop cannot hang the terminal
+        # the way a hung uiautomator dump did.
+        seen = []
+
+        class FakeTransport:
+            def shell(self, cmd, timeout=60):
+                seen.append(cmd)
+                return subprocess.CompletedProcess(["su", "-c", cmd], 0, "", "")
+
+        with patch.dict(os.environ, {"EPLUS_ON_DEVICE": "1"}):
+            with patch.object(ultra0, "get_transport", return_value=FakeTransport()):
+                ultra0._force_stop("com.android.vending")
+        self.assertEqual(seen, [
+            "/system/bin/timeout 10 /system/bin/am force-stop com.android.vending"])
+
+    def test_force_stop_timeout_warns_and_continues(self):
+        # Exit 124 = the `timeout` utility killed a hung force-stop:
+        # warn with the underlying error and continue, never abort.
+        class FakeTransport:
+            def shell(self, cmd, timeout=60):
+                return subprocess.CompletedProcess(["su", "-c", cmd], 124, "", "")
+
+        with patch.dict(os.environ, {"EPLUS_ON_DEVICE": "1"}):
+            with patch.object(ultra0, "get_transport", return_value=FakeTransport()):
+                buf = io.StringIO()
+                with redirect_stdout(buf):
+                    ultra0._force_stop("com.android.vending")
+        self.assertIn("Could not force-stop com.android.vending", buf.getvalue())
+        self.assertIn("continuing", buf.getvalue())
 
 
 class LauncherScriptTests(unittest.TestCase):

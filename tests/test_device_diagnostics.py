@@ -89,7 +89,11 @@ class DeviceDiagnosticsTests(unittest.TestCase):
             commands = [call.args[1] for call in adb.call_args_list]
             launch = f"monkey -p {mod.VENDING} -c android.intent.category.LAUNCHER 1"
             self.assertEqual(commands.count(launch), expected_launches)
-            self.assertEqual(commands.count(f"am force-stop {mod.VENDING}"), int(retry))
+            # The force-stop is wrapped in the Android `timeout` utility
+            # (absolute paths) so a hung `am` cannot hang the terminal.
+            self.assertEqual(commands.count(
+                f"/system/bin/timeout {mod.ANDROID_CMD_TIMEOUT_S} "
+                f"/system/bin/am force-stop {mod.VENDING}"), int(retry))
 
     def test_play_store_already_running_is_not_restarted(self):
         with patch.object(mod, "sh", return_value="1234") as adb:
@@ -105,7 +109,9 @@ class DeviceDiagnosticsTests(unittest.TestCase):
             self.assertTrue(mod.ensure_vending(retry_startup=True, restart=True))
         self.assertEqual(adb.call_args_list, [
             call("shell", f"pidof {mod.VENDING}"),
-            call("shell", f"am force-stop {mod.VENDING}", timeout=15, check=True),
+            call("shell", f"/system/bin/timeout {mod.ANDROID_CMD_TIMEOUT_S} "
+                          f"/system/bin/am force-stop {mod.VENDING}",
+                 timeout=15, check=True),
             call("shell", f"monkey -p {mod.VENDING} -c android.intent.category.LAUNCHER 1", timeout=30),
             call("shell", f"pidof {mod.VENDING}"),
         ])
@@ -129,7 +135,9 @@ class DeviceDiagnosticsTests(unittest.TestCase):
         ):
             def capture():
                 self.assertEqual(adb.call_args_list[0], call(
-                    "shell", f"am force-stop {mod.VENDING}", timeout=15, check=True))
+                    "shell", f"/system/bin/timeout {mod.ANDROID_CMD_TIMEOUT_S} "
+                             f"/system/bin/am force-stop {mod.VENDING}",
+                    timeout=15, check=True))
                 self.assertEqual(adb.call_args_list[-1], call("shell", f"am start -n {launcher}", timeout=25))
                 return f'<node package="{mod.VENDING}"/>'
 

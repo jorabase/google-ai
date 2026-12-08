@@ -41,7 +41,13 @@ class ManualVerificationTests(unittest.TestCase):
                 dump, read, cleanup = [call.args[0] for call in run.call_args_list]
                 path = dump[-1]
                 self.assertRegex(path, r"^/sdcard/eplus-ui-[0-9a-f]{32}\.xml$")
-                self.assertEqual(dump[-4:], ["shell", "uiautomator", "dump", path])
+                # The dump is wrapped in the Android `timeout` utility
+                # (absolute paths) so a hung uiautomator cannot hang the
+                # terminal; the Python timeout=20 is only a backstop.
+                self.assertEqual(dump[-6:], ["shell", "/system/bin/timeout",
+                                              str(ultra0.ANDROID_CMD_TIMEOUT_S),
+                                              "/system/bin/uiautomator",
+                                              "dump", path])
                 self.assertEqual(read[-3:], ["shell", "cat", path])
                 self.assertEqual(cleanup[-4:], ["shell", "rm", "-f", path])
                 self.assertEqual(log, "")
@@ -78,6 +84,20 @@ class ManualVerificationTests(unittest.TestCase):
              patch.object(ultra0.time, "sleep"):
             with self.assertRaises(ultra0.UICaptureError):
                 ultra0.ui_xml()
+
+    def test_dump_timeout_124_reports_plainly_and_retries_once(self):
+        # Exit 124 = the Android `timeout` utility killed a hung dump:
+        # a clear message, one retry, then fail closed — never a hang.
+        with patch.object(ultra0.subprocess, "run", side_effect=[
+                self._result(124), self._result(),
+                self._result(124), self._result()]) as run, \
+             patch.object(ultra0.time, "sleep"), \
+             patch.object(ultra0.sys, "stderr", io.StringIO()) as stderr:
+            with self.assertRaisesRegex(ultra0.UICaptureError, "^Android UI capture failed$"):
+                ultra0.ui_xml()
+            self.assertEqual(run.call_count, 4)  # dump+rm, dump+rm
+            self.assertIn("timed out after 10s", stderr.getvalue())
+            self.assertIn("uiautomator dump hung", stderr.getvalue())
             self.assertEqual(run.call_count, 4)
 
     def test_cleanup_failure_preserves_valid_capture(self):

@@ -113,6 +113,18 @@ HOST_STAGE_HELP = (
 FRIDA_REMOTE = "/data/local/tmp/frida-server"
 FRIDA_REQUIRED = "17.31.0"
 FRIDA_PORT = 27042  # frida-server listens on localhost only, on-device and on PC.
+# Shell-level guard (seconds) for Android commands that can block forever
+# on a stuck system service (uiautomator dump, am force-stop). The Python
+# subprocess timeout alone cannot bound them on-device: killing `su`
+# leaves the hung grandchild holding the stdout/stderr pipes, so
+# subprocess.run() waits for EOF forever — and Ctrl-C cannot cancel it
+# either, because the wait is inside communicate(). The Android `timeout`
+# utility kills the hung command itself and exits 124, so the shell call
+# always returns promptly. Absolute paths: the proot guest's PATH has no
+# /system/bin, and android_cmd() only rewrites the first word of a
+# segment, so a bare `timeout 10 uiautomator ...` would fail with 127
+# instead of running.
+ANDROID_CMD_TIMEOUT_S = 10
 REPORT_DIR = Path("ultra0-report")
 
 def report_filename(email: str) -> str:
@@ -214,7 +226,9 @@ def _force_stop(package: str) -> None:
     stays strict: a genuinely unreadable account still fails afterwards.
     """
     try:
-        sh("shell", f"am force-stop {package}", timeout=15, check=True)
+        sh("shell", f"/system/bin/timeout {ANDROID_CMD_TIMEOUT_S} "
+                    f"/system/bin/am force-stop {package}",
+           timeout=15, check=True)
     except RuntimeError as exc:
         warn(f"Could not force-stop {package} ({str(exc) or 'no details'}); continuing.")
 
@@ -475,7 +489,8 @@ def ensure_vending(*, retry_startup: bool = False, restart: bool = False) -> boo
         if attempt:
             warn("Google Play Store did not start during the offer check; restarting it once.")
             if sys.platform != "darwin":
-                sh("shell", f"am force-stop {VENDING}", timeout=15)
+                sh("shell", f"/system/bin/timeout {ANDROID_CMD_TIMEOUT_S} "
+                            f"/system/bin/am force-stop {VENDING}", timeout=15)
         try:
             sh("shell", f"monkey -p {VENDING} -c android.intent.category.LAUNCHER 1", timeout=30)
         except subprocess.TimeoutExpired:
@@ -606,7 +621,8 @@ def ensure_network():
     # Stop common VPN apps that may intercept Google Play network traffic.
     for p in ("com.github.metacubex.clash.meta", "com.github.kr328.clash"):
         if sh("shell", f"pm list packages | grep -q {p} && echo yes"):
-            sh("shell", f"am force-stop {p}")
+            sh("shell", f"/system/bin/timeout {ANDROID_CMD_TIMEOUT_S} "
+                        f"/system/bin/am force-stop {p}")
             warn(f"Temporarily stopped {p}, which may intercept Google Play traffic")
 
 
@@ -646,8 +662,26 @@ def _capture_ui_once() -> str:
         return subprocess.run(base + ["shell", *args], capture_output=True, timeout=timeout)
 
     try:
-        dumped = run("uiautomator", "dump", path, timeout=20)
+        # Shell-level `timeout` guard (see ANDROID_CMD_TIMEOUT_S): the
+        # Python timeout=20 below is only a backstop. A hung uiautomator
+        # would otherwise hang this call forever — killing `su` leaves
+        # the hung grandchild holding the pipes, so subprocess.run()
+        # never returns and Ctrl-C cannot cancel it.
+        dumped = run("/system/bin/timeout", str(ANDROID_CMD_TIMEOUT_S),
+                     "/system/bin/uiautomator", "dump", path, timeout=20)
         code = dumped.returncode
+        if code == 124:
+            # The Android `timeout` utility killed the dump: uiautomator
+            # hung (the UI is not ready, or UI automation is blocked on
+            # this rooted device). Report it plainly and return "":
+            # ui_xml() retries once, then fails closed — the terminal
+            # never hangs.
+            print(f"Android UI capture timed out after {ANDROID_CMD_TIMEOUT_S}s "
+                  f"(uiautomator dump hung — the UI may not be ready); "
+                  f"retrying once, then failing closed. "
+                  f"Try again with Google Play open in the foreground.",
+                  file=sys.stderr, flush=True)
+            return ""
         # Android shell exit 139 is SIGSEGV. An arbitrary ADB error or a
         # crashed host ADB process is not evidence of a completed dump.
         if code not in (0, 139):

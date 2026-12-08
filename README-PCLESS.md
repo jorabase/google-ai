@@ -55,9 +55,9 @@ Run real mode on the phone itself (next section) instead.
    sh run-termux.sh --read-only
    ```
    `run-termux.sh` detects Termux, delegates into Ubuntu proot when
-   `proot-distro` is available (installing `python3-venv` /
-   `python3-pip`, creating a `.venv`, and installing the pinned
-   dependencies), and runs `eplus.py` there with on-device mode on
+   `proot-distro` is available (using the system python3 directly —
+   no `.venv`; frida 17.31.0 is already installed globally in proot),
+   and runs `eplus.py` there with on-device mode on
    (`EPLUS_ON_DEVICE=1`). If proot is absent it falls back to Termux
    `python3` and says so.
 3. Or run the diagnostics directly, once the proot environment exists:

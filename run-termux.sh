@@ -165,8 +165,8 @@ if command -v proot-distro >/dev/null 2>&1; then
         done
         su -c "$_su_cmd"
         _rc=$?
-        # Best-effort: files the root guest created in the repo (venv,
-        # caches, reports) belong to root afterwards; hand them back to
+        # Best-effort: files the root guest created in the repo (caches,
+        # reports) belong to root afterwards; hand them back to
         # the Termux user so later non-root git/python work keeps working.
         su -c "chown -R $(id -u):$(id -g) $(_sq "$SCRIPT_DIR")" >/dev/null 2>&1 || true
         exit $_rc

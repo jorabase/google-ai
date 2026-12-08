@@ -16,6 +16,59 @@ SCRIPT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 # scripts/stage-module-host.sh below (Termux branch only); passed into
 # proot so ultra0.py can trust the host-staged markers.
 STAGING_OK=0
+# Toolkit script to run inside proot (default eplus.py diagnostics).
+# --script <file> runs another repo script instead, e.g. --script
+# pro_trial_stack.py --scan --serial local --account <email>.
+SCRIPT="eplus.py"
+
+# Print $1 single-quoted for safe embedding in a `su -c "..."` string.
+_sq() {
+    _v=$1
+    _v=$(printf '%s' "$_v" | sed "s/'/'\\\\''/g")
+    printf "'%s'" "$_v"
+}
+
+# True when the proot session can be launched as real Android root:
+# host `su` exists in Termux and a trivial proot login under it works.
+# Without this, the guest runs as the Termux app user (proot fakes uid 0
+# and sets NO_NEW_PRIVS, so setuid elevation is impossible inside proot)
+# and Android system commands that need real root (am force-stop,
+# uiautomator dump, dumpsys, input) fail even with /system/bin paths.
+_host_root_available() {
+    command -v su >/dev/null 2>&1 || return 1
+    su -c "proot-distro login ubuntu -- true" >/dev/null 2>&1
+}
+
+# Parse launcher-only flags out of "$@"; the rest is rebuilt into "$@"
+# and passed through to the toolkit script inside proot.
+STAGE_ARGS=""
+_rest=""
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --dry-run)
+            # Launcher flag AND script flag: staging honours it, and
+            # eplus.py must still receive it (it prints the on-device
+            # commands without running them).
+            STAGE_ARGS="--dry-run"
+            _rest="$_rest $(_sq "$1")"
+            shift
+            ;;
+        --script)
+            if [ $# -lt 2 ]; then
+                echo "run-termux.sh: --script needs a script file argument." >&2
+                exit 2
+            fi
+            SCRIPT="$2"
+            shift 2
+            ;;
+        *)
+            _rest="$_rest $(_sq "$1")"
+            shift
+            ;;
+    esac
+done
+# shellcheck disable=SC2086
+eval "set -- $_rest"
 
 is_termux() {
     case "${PREFIX:-}" in
@@ -45,12 +98,7 @@ if is_termux; then
     # host's, so no push from inside proot can ever reach it. Best-effort:
     # if staging fails, ultra0.py will report the precise fix when the
     # module is needed.
-    STAGE_ARGS=""
-    for _arg in "$@"; do
-        if [ "$_arg" = "--dry-run" ]; then
-            STAGE_ARGS="--dry-run"
-        fi
-    done
+    # (--dry-run was already parsed out of "$@" above, into STAGE_ARGS.)
     if [ -f "$SCRIPT_DIR/scripts/stage-module-host.sh" ]; then
         if sh "$SCRIPT_DIR/scripts/stage-module-host.sh" $STAGE_ARGS; then
             if [ -z "$STAGE_ARGS" ]; then
@@ -80,30 +128,31 @@ fi
 # belongs in proot Ubuntu, not in Termux Python.
 if command -v proot-distro >/dev/null 2>&1; then
     echo "Ubuntu proot found; running diagnostics inside proot Ubuntu (Python 3.12)."
-    proot-distro login ubuntu -- bash -c '
-        set -eu
-        export EPLUS_ON_DEVICE=1
-        export EPLUS_IN_PROOT=1
-        cd "$1"
-        if [ "$2" = 1 ]; then
-            export EPLUS_MODULES_STAGED=1
-        fi
-        shift 2
-        if ! command -v python3 >/dev/null 2>&1 || ! python3 -m venv --help >/dev/null 2>&1; then
-            echo "Installing python3-venv and python3-pip in proot Ubuntu..."
-            apt install -y python3-venv python3-pip
-        fi
-        if [ ! -d .venv ]; then
-            python3 -m venv .venv
-            . .venv/bin/activate
-            if [ -f requirements.txt ]; then
-                pip install -r requirements.txt
-            fi
-        else
-            . .venv/bin/activate
-        fi
-        exec python3 eplus.py "$@"
-    ' _ "$SCRIPT_DIR" "$STAGING_OK" "$@"
+    if _host_root_available; then
+        # Launch proot as real Android root: the guest then runs as uid 0
+        # with the su SELinux context, so Android system commands (am,
+        # uiautomator dump, dumpsys, input) work with full permissions.
+        # Without this the guest runs as the Termux app user and those
+        # commands fail even with /system/bin paths (proot fakes uid 0
+        # and sets NO_NEW_PRIVS, so setuid elevation is impossible
+        # inside proot).
+        echo "Root available: launching proot as real Android root (su)."
+        _su_cmd="sh $(_sq "$SCRIPT_DIR/scripts/enter-proot.sh") $(_sq "$SCRIPT_DIR") $(_sq "$STAGING_OK") $(_sq "$SCRIPT")"
+        for _a in "$@"; do
+            _su_cmd="$_su_cmd $(_sq "$_a")"
+        done
+        su -c "$_su_cmd"
+        _rc=$?
+        # Best-effort: files the root guest created in the repo (venv,
+        # caches, reports) belong to root afterwards; hand them back to
+        # the Termux user so later non-root git/python work keeps working.
+        su -c "chown -R $(id -u):$(id -g) $(_sq "$SCRIPT_DIR")" >/dev/null 2>&1 || true
+        exit $_rc
+    fi
+    echo "WARNING: 'su' is not available (or a root proot login failed); launching proot unprivileged."
+    echo "Android system commands (am, uiautomator, dumpsys, input) will fail;"
+    echo "enable root for Termux and re-run this script."
+    sh "$SCRIPT_DIR/scripts/enter-proot.sh" "$SCRIPT_DIR" "$STAGING_OK" "$SCRIPT" "$@"
     exit $?
 fi
 
@@ -117,4 +166,4 @@ if ! command -v python3 >/dev/null 2>&1; then
     exit 2
 fi
 
-exec python3 "$SCRIPT_DIR/eplus.py" "$@"
+exec python3 "$SCRIPT_DIR/$SCRIPT" "$@"

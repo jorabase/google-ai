@@ -9,6 +9,9 @@ Nothing here connects to a device, Frida or Google Play.
 import importlib.util
 import io
 import os
+import re
+import subprocess
+import tempfile
 import time
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
@@ -16,6 +19,15 @@ from pathlib import Path
 from unittest.mock import patch
 
 import pro_trial_stack as stack
+import ultra0
+from eplus_transport import AdbTransport, LocalTransport, android_cmd
+
+ROOT = Path(__file__).resolve().parents[1]
+PATH_EXPORT = 'export PATH="$PATH:/system/bin:/system/xbin:/vendor/bin"; '
+
+
+def _completed(argv, returncode=0, stdout="", stderr=""):
+    return subprocess.CompletedProcess(argv, returncode, stdout, stderr)
 
 SERIAL = "emulator-5554"
 ACCOUNT = "tester@example.com"
@@ -111,6 +123,263 @@ class HandlerVisibilityTests(unittest.TestCase):
         self.assertEqual(code, 1)
         self.assertIn("Traceback", out)
         self.assertIn("RuntimeError: am force-stop com.android.vending failed", out)
+
+
+class AndroidCmdRewriteTests(unittest.TestCase):
+    """Bare Android binaries are rewritten to absolute /system/bin paths.
+
+    Inside proot the guest bash has no /system/bin on PATH, so a bare
+    `am`/`uiautomator` fails with exit 127 even though /system is bound
+    into the guest by proot-distro's defaults.
+    """
+
+    def test_bare_android_binaries_rewritten(self):
+        cases = {
+            "am force-stop com.android.vending":
+                "/system/bin/am force-stop com.android.vending",
+            "uiautomator dump /sdcard/eplus-ui-x.xml":
+                "/system/bin/uiautomator dump /sdcard/eplus-ui-x.xml",
+            "dumpsys account | grep 'type=com.google'":
+                "/system/bin/dumpsys account | grep 'type=com.google'",
+            "pm list packages | grep -q com.foo && echo yes":
+                "/system/bin/pm list packages | grep -q com.foo && echo yes",
+            "settings get global http_proxy":
+                "/system/bin/settings get global http_proxy",
+            "settings put global http_proxy :0":
+                "/system/bin/settings put global http_proxy :0",
+            "input tap 100 200": "/system/bin/input tap 100 200",
+            "input keyevent 4": "/system/bin/input keyevent 4",
+            "monkey -p com.foo -c android.intent.category.LAUNCHER 1":
+                "/system/bin/monkey -p com.foo -c android.intent.category.LAUNCHER 1",
+            "getprop ro.product.cpu.abi":
+                "/system/bin/getprop ro.product.cpu.abi",
+            "cmd package resolve-activity --brief -a android.intent.action.MAIN -p com.android.vending":
+                "/system/bin/cmd package resolve-activity --brief -a android.intent.action.MAIN -p com.android.vending",
+            "am force-stop com.a; input tap 1 2":
+                "/system/bin/am force-stop com.a; /system/bin/input tap 1 2",
+        }
+        for cmd, want in cases.items():
+            got, used = android_cmd(cmd)
+            self.assertEqual(got, want, cmd)
+            self.assertTrue(used, cmd)
+
+    def test_non_android_commands_untouched(self):
+        for cmd in (
+            "id",
+            "cp a b",
+            "test ! -L /x && test -f /x && chmod 644 /x && echo ok",
+            "su -c 'test -f /x'",
+            "/system/bin/am start -n x/y",
+            "pidof com.google.android.apps.subscriptions.red",
+            "cat /sdcard/eplus-ui-x.xml",
+            "rm -f /sdcard/eplus-ui-x.xml",
+        ):
+            got, used = android_cmd(cmd)
+            self.assertEqual(got, cmd, cmd)
+            self.assertFalse(used, cmd)
+
+
+class LocalTransportShellRewriteTests(unittest.TestCase):
+    def _run_shell(self, cmd, env=None):
+        transport = LocalTransport()
+        with patch.dict(os.environ, env or {}, clear=False):
+            with patch("eplus_transport.subprocess.run",
+                       return_value=_completed(["su", "-c", cmd])) as run:
+                transport.shell(cmd)
+        return run.call_args.args[0]
+
+    def test_am_rewritten_to_system_bin_under_su(self):
+        argv = self._run_shell("am force-stop com.android.vending")
+        self.assertEqual(argv, ["su", "-c",
+                                PATH_EXPORT + "/system/bin/am force-stop com.android.vending"])
+
+    def test_uiautomator_rewritten(self):
+        argv = self._run_shell("uiautomator dump /sdcard/eplus-ui-x.xml")
+        self.assertEqual(argv, ["su", "-c",
+                                PATH_EXPORT + "/system/bin/uiautomator dump /sdcard/eplus-ui-x.xml"])
+
+    def test_piped_dumpsys_rewritten(self):
+        argv = self._run_shell("dumpsys account | grep 'type=com.google'")
+        self.assertEqual(argv, ["su", "-c",
+                                PATH_EXPORT + "/system/bin/dumpsys account | grep 'type=com.google'"])
+
+    def test_plain_commands_keep_exact_old_argv(self):
+        # No Android binary: no rewrite, no PATH export — the Step 5
+        # ["su", "-c", "id"] contract is unchanged.
+        self.assertEqual(self._run_shell("id"), ["su", "-c", "id"])
+        self.assertEqual(self._run_shell("cp a b"), ["su", "-c", "cp a b"])
+
+    def test_shell_override_wraps_rewritten_command(self):
+        argv = self._run_shell(
+            "am force-stop com.android.vending",
+            env={"EPLUS_LOCAL_SHELL": "/bin/bash"})
+        self.assertEqual(argv, ["su", "-c",
+                                "/bin/bash -c " + "'%s%s'"
+                                % (PATH_EXPORT, "/system/bin/am force-stop com.android.vending")])
+
+    def test_pc_adb_transport_keeps_bare_names(self):
+        transport = AdbTransport()
+        with patch("eplus_transport.subprocess.run",
+                   return_value=_completed(["adb"])) as run:
+            transport.shell("am force-stop com.android.vending")
+        self.assertEqual(run.call_args.args[0],
+                         ["adb", "shell", "am force-stop com.android.vending"])
+
+
+class UICaptureDiagnosticsTests(unittest.TestCase):
+    def _fake_transport(self, dump_result):
+        class FakeTransport:
+            def run(self, argv, timeout=60):
+                if argv[1:2] == ["uiautomator"]:
+                    return subprocess.CompletedProcess(
+                        argv, dump_result[0], dump_result[1], dump_result[2])
+                return subprocess.CompletedProcess(argv, 0, "", "")
+        return FakeTransport()
+
+    def test_dump_failure_reports_exit_code_and_stderr(self):
+        fake = self._fake_transport(
+            (127, "", "bash: line 1: uiautomator: command not found"))
+        with patch.dict(os.environ, {"EPLUS_ON_DEVICE": "1"}):
+            with patch.object(ultra0, "get_transport", return_value=fake):
+                buf = io.StringIO()
+                with redirect_stderr(buf):
+                    result = ultra0._capture_ui_once()
+        self.assertEqual(result, "")
+        err = buf.getvalue()
+        self.assertIn("127", err)
+        self.assertIn("command not found", err)
+        self.assertNotIn("diagnostic omitted", err)
+
+    def test_dump_failure_debug_line_with_eplus_debug(self):
+        fake = self._fake_transport(
+            (127, "", "bash: line 1: uiautomator: command not found"))
+        with patch.dict(os.environ, {"EPLUS_ON_DEVICE": "1", "EPLUS_DEBUG": "1"}):
+            with patch.object(ultra0, "get_transport", return_value=fake):
+                buf = io.StringIO()
+                with redirect_stderr(buf):
+                    ultra0._capture_ui_once()
+        self.assertIn("UI capture debug", buf.getvalue())
+
+    def test_dump_stderr_is_redacted_before_printing(self):
+        # Dump stderr can carry the raw UI hierarchy (account emails);
+        # diagnostics must never leak it into logs.
+        fake = self._fake_transport(
+            (1, "", "<hierarchy>private@example.com</hierarchy>"))
+        with patch.dict(os.environ, {"EPLUS_ON_DEVICE": "1"}):
+            with patch.object(ultra0, "get_transport", return_value=fake):
+                buf = io.StringIO()
+                with redirect_stderr(buf):
+                    self.assertEqual(ultra0._capture_ui_once(), "")
+        err = buf.getvalue()
+        self.assertIn("dump exit 1", err)
+        self.assertIn("[UI hierarchy omitted]", err)
+        self.assertNotIn("private@example.com", err)
+        self.assertNotIn("<hierarchy>", err)
+
+    def test_dump_stderr_email_is_masked(self):
+        fake = self._fake_transport(
+            (1, "", "uiautomator: cannot reach private@example.com"))
+        with patch.dict(os.environ, {"EPLUS_ON_DEVICE": "1"}):
+            with patch.object(ultra0, "get_transport", return_value=fake):
+                buf = io.StringIO()
+                with redirect_stderr(buf):
+                    ultra0._capture_ui_once()
+        err = buf.getvalue()
+        self.assertIn("[account hidden]", err)
+        self.assertNotIn("private@example.com", err)
+
+    def test_successful_dump_still_parses(self):
+        xml = ('<?xml version="1.0" encoding="UTF-8"?>'
+               '<hierarchy rotation="0"><node text="x" bounds="[0,0][10,10]"/></hierarchy>')
+        class FakeTransport:
+            def run(self, argv, timeout=60):
+                if argv[1:2] == ["uiautomator"]:
+                    return subprocess.CompletedProcess(argv, 0, "", "")
+                if argv[1:2] == ["cat"]:
+                    return subprocess.CompletedProcess(argv, 0, xml, "")
+                return subprocess.CompletedProcess(argv, 0, "", "")
+        with patch.dict(os.environ, {"EPLUS_ON_DEVICE": "1"}):
+            with patch.object(ultra0, "get_transport", return_value=FakeTransport()):
+                buf = io.StringIO()
+                with redirect_stderr(buf):
+                    self.assertEqual(ultra0._capture_ui_once(), xml)
+
+
+class LauncherScriptTests(unittest.TestCase):
+    def test_run_termux_launches_proot_as_root_with_fallback(self):
+        text = (ROOT / "run-termux.sh").read_text(encoding="utf-8")
+        self.assertIn("scripts/enter-proot.sh", text)
+        self.assertIn("su -c", text)
+        self.assertIn("_host_root_available", text)
+        self.assertIn("WARNING: 'su' is not available", text)
+        self.assertIn("--script", text)
+
+    def test_enter_proot_script(self):
+        text = (ROOT / "scripts/enter-proot.sh").read_text(encoding="utf-8")
+        self.assertIn("proot-distro login ubuntu", text)
+        self.assertIn("EPLUS_ON_DEVICE=1", text)
+        self.assertIn("EPLUS_IN_PROOT=1", text)
+        self.assertIn("EPLUS_MODULES_STAGED=1", text)
+        self.assertIn('exec python3 "$_script" "$@"', text)
+
+    def test_launcher_scripts_syntax(self):
+        for name in ("run-termux.sh", "scripts/enter-proot.sh",
+                     "scripts/stage-module-host.sh"):
+            result = subprocess.run(["sh", "-n", str(ROOT / name)],
+                                    capture_output=True, text=True, timeout=30)
+            self.assertEqual(result.returncode, 0, name)
+
+    def test_sq_quoting_helper(self):
+        # Extract the real _sq() from run-termux.sh and exercise it: the
+        # su -c command string must survive spaces and single quotes.
+        text = (ROOT / "run-termux.sh").read_text(encoding="utf-8")
+        match = re.search(r"(?ms)^_sq\(\) \{(.*?)^\}", text)
+        self.assertIsNotNone(match, "_sq() not found in run-termux.sh")
+        with tempfile.TemporaryDirectory() as tmp:
+            helper = Path(tmp) / "sq.sh"
+            helper.write_text(match.group(0) + "\n"
+                "[ \"$(_sq \"abc\")\" = \"'abc'\" ] || exit 1\n"
+                "[ \"$(_sq \"a b\")\" = \"'a b'\" ] || exit 2\n"
+                "[ \"$(_sq \"it's\")\" = \"'it'\\''s'\" ] || exit 3\n"
+                "_want=\"it's a --test\"\n"
+                "eval \"set -- $(_sq \"it's a --test\")\"\n"
+                "[ \"$1\" = \"$_want\" ] || exit 4\n"
+                "echo OK\n", encoding="utf-8")
+            result = subprocess.run(["sh", str(helper)],
+                                    capture_output=True, text=True, timeout=30)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertIn("OK", result.stdout)
+
+    def test_arg_parsing_keeps_dry_run_and_script(self):
+        # The launcher-only flags are parsed out of "$@", but --dry-run
+        # must ALSO reach the toolkit script (eplus.py prints commands
+        # instead of running them) and --script selects the script.
+        text = (ROOT / "run-termux.sh").read_text(encoding="utf-8")
+        lines = text.splitlines(keepends=True)
+        start = next(i for i, line in enumerate(lines)
+                     if line.startswith('STAGE_ARGS=""'))
+        end = next(i for i, line in enumerate(lines)
+                   if line.startswith('eval "set -- '))
+        parse = "".join(lines[start:end + 1])
+        sq = re.search(r"(?ms)^_sq\(\) \{(.*?)^\}", text).group(0)
+        with tempfile.TemporaryDirectory() as tmp:
+            helper = Path(tmp) / "parse.sh"
+            helper.write_text(sq + "\n" + parse +
+                "[ \"$SCRIPT\" = \"pro_trial_stack.py\" ] || exit 1\n"
+                "[ \"$STAGE_ARGS\" = \"--dry-run\" ] || exit 2\n"
+                "[ \"$#\" = 7 ] || exit 3\n"
+                "[ \"$1\" = \"--on-device\" ] || exit 4\n"
+                "[ \"$2\" = \"--dry-run\" ] || exit 5\n"
+                "[ \"$3\" = \"--scan\" ] || exit 6\n"
+                "[ \"$7\" = \"olidmounshi@gmail.com\" ] || exit 7\n"
+                "echo OK\n", encoding="utf-8")
+            result = subprocess.run(
+                ["sh", str(helper), "--on-device", "--dry-run",
+                 "--script", "pro_trial_stack.py", "--scan", "--serial",
+                 "local", "--account", "olidmounshi@gmail.com"],
+                capture_output=True, text=True, timeout=30)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertIn("OK", result.stdout)
 
 
 if __name__ == "__main__":

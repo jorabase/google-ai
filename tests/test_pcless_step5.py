@@ -303,14 +303,22 @@ class StageScriptTests(unittest.TestCase):
 class RunTermuxStagingTests(unittest.TestCase):
     def test_run_termux_stages_before_proot_and_exports_markers(self):
         content = (ROOT / "run-termux.sh").read_text(encoding="utf-8")
+        enter = (ROOT / "scripts" / "enter-proot.sh").read_text(
+            encoding="utf-8")
         self.assertIn("stage-module-host.sh", content)
-        self.assertIn("EPLUS_IN_PROOT=1", content)
-        self.assertIn("EPLUS_MODULES_STAGED", content)
-        # Staging happens in the Termux branch, before the proot login.
+        # The proot invocation (with its env exports) moved to
+        # scripts/enter-proot.sh; run-termux.sh launches it after staging
+        # and passes the staging flag through as STAGING_OK.
+        self.assertIn("EPLUS_IN_PROOT=1", enter)
+        self.assertIn("EPLUS_MODULES_STAGED=1", enter)
+        self.assertIn("STAGING_OK", content)
+        self.assertIn("scripts/enter-proot.sh", content)
+        # Staging happens in the Termux branch, before the proot entry.
         self.assertLess(content.index("stage-module-host.sh"),
-                        content.index("proot-distro login"))
+                        content.index("scripts/enter-proot.sh"))
         # No /data bind into the guest: staging is the safe approach.
         self.assertNotIn("--bind", content)
+        self.assertNotIn("--bind", enter)
 
     def test_staging_script_is_posix_sh(self):
         content = (ROOT / "scripts" / "stage-module-host.sh").read_text(

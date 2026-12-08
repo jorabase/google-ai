@@ -20,6 +20,7 @@ shape. No credentials, no network calls.
 from __future__ import annotations
 
 import os
+import re
 import shlex
 import subprocess
 from pathlib import Path
@@ -66,6 +67,66 @@ def _is_host_only_path(path) -> bool:
 def on_device_mode() -> bool:
     """True when the toolkit runs on the phone itself (no ADB link)."""
     return os.environ.get("EPLUS_ON_DEVICE") == "1"
+
+
+# Android system binaries: present on the device under /system/bin, never
+# in the proot guest's PATH. A bare invocation fails inside proot with
+# exit 127 ("command not found") even though /system IS bound into the
+# guest by proot-distro's defaults. The rewrite below is the PATH fix;
+# it does not by itself grant the permissions these commands need
+# (am force-stop, uiautomator dump, dumpsys, input all need real root,
+# which proot cannot provide — run-termux.sh launches proot as real
+# Android root via host `su` for that; see scripts/enter-proot.sh).
+ANDROID_BINARIES = frozenset({
+    "am", "appops", "app_process", "bm", "bu", "cmd", "content",
+    "device_config", "dumpsys", "getprop", "ime", "input", "locksettings",
+    "logcat", "media", "monkey", "pm", "screencap", "screenrecord",
+    "service", "settings", "sm", "svc", "telecom", "uiautomator",
+    "vdc", "wm",
+})
+ANDROID_BIN_DIRS = ("/system/bin", "/system/xbin", "/vendor/bin")
+
+_SEGMENT_SEP_RE = re.compile(r"(\s*(?:&&|\|\||[;|&])\s*)")
+
+
+def android_cmd(cmd: str) -> tuple[str, bool]:
+    """Rewrite bare Android binary names to absolute /system/bin paths.
+
+    Returns ``(rewritten, used_android)``: ``used_android`` is True when
+    any ;- / &&- / ||- / |-separated segment of the command starts with a
+    known Android binary. The first word of each segment is rewritten;
+    quotes are not tracked (callers pass simple commands), and a missed
+    rewrite is covered by the PATH export in :meth:`LocalTransport.shell`.
+    Commands that already use an absolute path, and non-Android binaries
+    (``id``, ``cp``, ``test``, ``su``, ...), are left untouched. PC
+    callers never see this: it is applied only by LocalTransport.
+    """
+    used = False
+
+    def rewrite_segment(segment: str) -> str:
+        nonlocal used
+        stripped = segment.lstrip()
+        if not stripped:
+            return segment
+        head, sep, tail = stripped.partition(" ")
+        # A leading `!` (negation) is not a command word.
+        if head == "!":
+            inner_head, inner_sep, inner_tail = tail.lstrip().partition(" ")
+            if inner_head in ANDROID_BINARIES:
+                used = True
+                return segment[:len(segment) - len(stripped)] + "! /system/bin/" + inner_head + inner_sep + inner_tail
+            return segment
+        if head in ANDROID_BINARIES:
+            used = True
+            return segment[:len(segment) - len(stripped)] + "/system/bin/" + head + sep + tail
+        return segment
+
+    parts = _SEGMENT_SEP_RE.split(cmd)
+    rewritten = "".join(
+        rewrite_segment(part) if i % 2 == 0 else part
+        for i, part in enumerate(parts)
+    )
+    return rewritten, used
 
 
 def get_transport(adb=None, serial=None):
@@ -144,10 +205,12 @@ class LocalTransport:
 
     ``shell(cmd)`` is the single choke point: every on-device command runs
     as root through plain ``su -c '<cmd>'`` (``$EPLUS_LOCAL_SHELL``, when
-    set, wraps it as ``su -c '<shell> -c <cmd>'``). Copies to Android
-    host paths (``/data/...``, ``/system/...``, ...) are refused under
-    proot: the guest rootfs is not the host, so they would silently land
-    in the wrong place — stage such files from Termux instead
+    set, wraps it as ``su -c '<shell> -c <cmd>'``). Bare Android binaries
+    in ``cmd`` are rewritten to absolute ``/system/bin`` paths first
+    (see :func:`android_cmd`): the proot guest's PATH has no /system/bin.
+    Copies to Android host paths (``/data/...``, ``/system/...``, ...) are
+    refused under proot: the guest rootfs is not the host, so they would
+    silently land in the wrong place — stage such files from Termux instead
     (``scripts/stage-module-host.sh``).
     """
 
@@ -162,12 +225,28 @@ class LocalTransport:
         su implementations. When $EPLUS_LOCAL_SHELL is set, the command
         is wrapped as ``su -c '<shell> -c <cmd>'`` so a specific shell
         binary is still honoured.
+
+        Before that, bare Android binaries in ``cmd`` are rewritten to
+        absolute ``/system/bin`` paths (:func:`android_cmd`): the proot
+        guest's PATH has no /system/bin, so a bare ``am``/``uiautomator``
+        fails there with exit 127 even though /system is bound into the
+        guest. When an Android binary is used, the executed shell's PATH
+        also gains /system/bin:/system/xbin:/vendor/bin, so anything the
+        rewrite misses (or an Android script's own sub-invocations) still
+        resolves. Commands without Android binaries keep their exact
+        previous argv.
         """
+        rewritten, used_android = android_cmd(cmd)
+        if used_android:
+            rewritten = (
+                'export PATH="$PATH:/system/bin:/system/xbin:/vendor/bin"; '
+                + rewritten
+            )
         shell = os.environ.get("EPLUS_LOCAL_SHELL")
         if shell:
-            payload = "%s -c %s" % (shlex.quote(shell), shlex.quote(cmd))
+            payload = "%s -c %s" % (shlex.quote(shell), shlex.quote(rewritten))
         else:
-            payload = cmd
+            payload = rewritten
         argv = ["su", "-c", payload]
         return subprocess.run(
             argv, capture_output=True, text=True,

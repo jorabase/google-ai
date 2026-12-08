@@ -615,6 +615,21 @@ class UICaptureError(RuntimeError):
     """Android UI capture failed; do not infer account or checkout state."""
 
 
+def _redact_capture_detail(text: str) -> str:
+    """Sanitize a UI-capture stderr snippet before it is printed.
+
+    Dump stderr can contain the raw UI hierarchy (account emails, node
+    text), which must never reach logs or diagnostics. Anything that
+    looks like dumped XML is replaced wholesale; email addresses are
+    masked. The snippet is truncated after redaction.
+    """
+    if "<hierarchy" in text or "<node" in text:
+        return "[UI hierarchy omitted]"
+    redacted = re.sub(r"[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}",
+                      "[account hidden]", text)
+    return redacted.strip()[:300] or "(empty)"
+
+
 def _capture_ui_once() -> str:
     """Read only a fresh, complete hierarchy from a successful or SIGSEGV dump."""
     path = f"/sdcard/eplus-ui-{uuid4().hex}.xml"
@@ -638,8 +653,23 @@ def _capture_ui_once() -> str:
         if code not in (0, 139):
             if re.search(rb"segmentation fault|sigsegv", dumped.stderr, re.I):
                 raise UICaptureError("Android UI capture failed")
-            print(f"Android UI capture failed: dump exit {code}; diagnostic omitted",
+            # Never hide the failure behind "diagnostic omitted": the exit
+            # code and the dump's own stderr name the cause (e.g. exit 127
+            # "command not found" when an Android binary is not on PATH).
+            # The stderr snippet is redacted first: dump output can carry
+            # the raw UI hierarchy (account emails, node text), which must
+            # never reach logs. With EPLUS_DEBUG=1 the full streams are
+            # printed as well, redacted the same way.
+            err = (dumped.stderr or b"").decode("utf-8", "replace")
+            print(f"Android UI capture failed: dump exit {code}; "
+                  f"stderr: {_redact_capture_detail(err)}",
                   file=sys.stderr, flush=True)
+            if os.environ.get("EPLUS_DEBUG") == "1":
+                out = (dumped.stdout or b"").decode("utf-8", "replace")
+                print(f"UI capture debug: uiautomator dump {path}; "
+                      f"stdout: {_redact_capture_detail(out)[:500] or '(empty)'}; "
+                      f"stderr: {_redact_capture_detail(err)}",
+                      file=sys.stderr, flush=True)
             return ""
         read = run("cat", path, timeout=5)
         if read.returncode == 0:
@@ -654,8 +684,16 @@ def _capture_ui_once() -> str:
             # The contributor observed complete XML before a crash. If the
             # file is missing, unreadable or malformed, preserve fail-closed recovery.
             raise UICaptureError("Android UI capture failed")
-        print(f"Android UI capture failed: invalid hierarchy (dump exit {code}, read exit {read.returncode})",
+        err = (dumped.stderr or b"").decode("utf-8", "replace")
+        print(f"Android UI capture failed: invalid hierarchy (dump exit {code}, read exit {read.returncode}); "
+              f"stderr: {_redact_capture_detail(err)}",
               file=sys.stderr, flush=True)
+        if os.environ.get("EPLUS_DEBUG") == "1":
+            out = (dumped.stdout or b"").decode("utf-8", "replace")
+            print(f"UI capture debug: uiautomator dump {path}; "
+                  f"stdout: {_redact_capture_detail(out)[:500] or '(empty)'}; "
+                  f"stderr: {_redact_capture_detail(err)}",
+                  file=sys.stderr, flush=True)
         return ""
     finally:
         try:

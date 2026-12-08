@@ -14,8 +14,17 @@ Toolkit), audited at branch `main`, commit
   binaries, no prebuilt APKs beyond the upstream tree itself, which is
   unchanged in the baseline commit).
 - Target: a PC-less workflow for a user with **no Windows/Linux PC** —
-  Android 13 phone (NOT rooted) + Muse Cloud Linux, using Termux +
-  Wireless ADB for device diagnostics and a Mobile-to-Cloud bridge.
+  a **rooted Android 10 cloud phone** (ePhone "Cloud Phone 1"), running
+  the toolkit **on-device** in Termux + Ubuntu proot (Python 3.12),
+  with Frida 17.31.0 already running on `127.0.0.1:27042`. There is no
+  PC host and no ADB link: **the phone IS the device**. On-device
+  commands run via root (`su -c`), file transfers use `cp`, and the
+  device is addressed by the fixed pseudo-serial `local`.
+  ADB-over-TCP is blocked on this phone (adbd never listens on 5555)
+  and there is no Wireless debugging, so no Wireless ADB flow is used
+  anywhere in the port. An earlier draft of this note described a
+  non-rooted Android 13 phone + Wireless ADB; that assumption was wrong
+  for this device and has been removed.
 - The baseline commit is the audited upstream tree exactly as-is. All
   port changes are uncommitted on top of it, so `git diff` shows exactly
   what the port adds or changes. Nothing in this workspace has been

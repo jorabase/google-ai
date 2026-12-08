@@ -4,9 +4,17 @@ No network, no real adb, no real device. Everything here runs against
 mocks, a temporary SQLite file, or a bridge server bound to 127.0.0.1
 on an ephemeral port. The sibling modules are imported from the repo
 root (``tests/`` lives one level below it).
+
+On-device mode (``--on-device`` / ``EPLUS_ON_DEVICE=1``) is tested
+through dry-run output only: the printed commands must use ``su -c``
+with the pseudo-serial ``local``, the root check must be ``su -c id``,
+and the output must never contain ``adb pair``. Real on-device runs
+need root on the phone and are validated on-device (Phase 3, Step 5),
+not in CI.
 """
 
 import json
+import re
 import socket
 import subprocess
 import sys
@@ -398,13 +406,17 @@ def test_cli_mock_json_via_subprocess():
     assert eplus.STATUS_SUBSCRIPTION_CONFIRMED not in proc.stdout
 
 
-def test_cli_dry_run_exits_zero(capsys):
+def test_cli_dry_run_exits_zero(monkeypatch, capsys):
+    # Default mode: on-device must be off, so dry-run still prints adb.
+    monkeypatch.delenv("EPLUS_ON_DEVICE", raising=False)
     code = eplus.main(["--read-only", "--dry-run"])
     assert code == eplus.EXIT_OK
     assert "adb" in capsys.readouterr().out.lower()
 
 
 def test_cli_real_mode_without_adb_exits_missing(monkeypatch):
+    # Default mode: on-device must be off, so missing adb still exits 2.
+    monkeypatch.delenv("EPLUS_ON_DEVICE", raising=False)
     monkeypatch.setenv("PATH", "")
     monkeypatch.delenv("ADB_PATH", raising=False)
     monkeypatch.delenv("ANDROID_HOME", raising=False)
@@ -525,3 +537,66 @@ def test_dashboard_contains_all_statuses():
         eplus.STATUS_SUBSCRIPTION_CONFIRMED,
     ):
         assert name in html, "dashboard is missing status: " + name
+
+
+# ---------------------------------------------------------------------------
+# On-device mode (--on-device / EPLUS_ON_DEVICE=1)
+#
+# Contract (Step 2 implements eplus.py to the same contract): the flag
+# or the env var selects on-device mode; in on-device dry-run mode the
+# printed commands use `su -c` and the pseudo-serial `local`, never
+# contain `adb pair`, and the root check is `su -c id`. No test here
+# asserts Wireless ADB behaviour; none did before either.
+# ---------------------------------------------------------------------------
+
+
+def test_cli_on_device_flag_dry_run_uses_su_and_local(capsys):
+    code = eplus.main(["--read-only", "--dry-run", "--on-device"])
+    assert code == eplus.EXIT_OK
+    out = capsys.readouterr().out
+    assert "su -c" in out
+    assert "local" in out
+    assert "adb pair" not in out.lower()
+
+
+def test_cli_on_device_env_dry_run_uses_su_and_local(monkeypatch, capsys):
+    monkeypatch.setenv("EPLUS_ON_DEVICE", "1")
+    code = eplus.main(["--read-only", "--dry-run"])
+    assert code == eplus.EXIT_OK
+    out = capsys.readouterr().out
+    assert "su -c" in out
+    assert "local" in out
+    assert "adb pair" not in out.lower()
+
+
+def test_cli_on_device_dry_run_root_check_is_su_id(capsys):
+    code = eplus.main(["--read-only", "--dry-run", "--on-device"])
+    assert code == eplus.EXIT_OK
+    out = capsys.readouterr().out
+    # Quoting around `id` is an implementation detail; allow `su -c id`
+    # or `su -c 'id'` / `su -c "id"`.
+    assert re.search(r"su -c\s+['\"]?id['\"]?", out), out
+
+
+def test_cli_on_device_dry_run_needs_no_adb(monkeypatch, capsys):
+    # On-device dry-run must not need adb at all: no adb on PATH, no
+    # ADB_PATH, and it still exits 0 printing su -c commands.
+    monkeypatch.setenv("PATH", "")
+    monkeypatch.delenv("ADB_PATH", raising=False)
+    monkeypatch.setenv("EPLUS_ON_DEVICE", "1")
+    code = eplus.main(["--read-only", "--dry-run"])
+    assert code == eplus.EXIT_OK
+    out = capsys.readouterr().out
+    assert "su -c" in out
+    assert "adb pair" not in out.lower()
+
+
+def test_cli_on_device_off_by_default(monkeypatch, capsys):
+    # Without the flag or the env var, dry-run keeps the old adb output
+    # and prints no on-device commands.
+    monkeypatch.delenv("EPLUS_ON_DEVICE", raising=False)
+    code = eplus.main(["--read-only", "--dry-run"])
+    assert code == eplus.EXIT_OK
+    out = capsys.readouterr().out
+    assert "adb" in out.lower()
+    assert "su -c" not in out

@@ -738,7 +738,8 @@ def ensure_billing_module(device_module, remote_path, local_source):
 class FridaBridge:
     def __init__(self, timeout=90, frida_port=27042, billing_module=DEFAULT_BILLING_MODULE,
                  billing_module_source=DEFAULT_BILLING_MODULE_SOURCE,
-                 expected_account="", expected_device=""):
+                 expected_account="", expected_device="",
+                 reuse_running_app=False, attach_settle_s=0):
         self.timeout = timeout
         self.frida_port = frida_port
         self.billing_module = billing_module
@@ -751,6 +752,13 @@ class FridaBridge:
         self.device = None
         self.expected_account = expected_account
         self.expected_device = expected_device
+        # Warm-reuse (dashboard scan path): reuse an already running
+        # Google One instead of force-stopping it, and wait this many
+        # seconds after the PID is verified before the first attach,
+        # so the app finishes loading its UI and JVM. Both default to
+        # off, preserving the old behaviour for every other caller.
+        self.reuse_running_app = reuse_running_app
+        self.attach_settle_s = attach_settle_s
 
     def __enter__(self):
         import frida
@@ -830,13 +838,14 @@ class FridaBridge:
                 raise StateError("Play Store is using a different account than the one selected.")
             ultra0.ensure_frida_server()
             ultra0.ensure_module_apk(self.billing_module_source, self.billing_module)
-            pid = ultra0.launch_app()
+            pid = ultra0.launch_app(restart=not self.reuse_running_app)
             if not pid:
                 print("EPLUS_ISSUE:app_not_started", flush=True)
                 raise StateError("Google One did not start.")
             identity = ultra0.verify_adb_target_pid(pid, LOCAL_SERIAL)
             print("Verified Google One PID %d via local transport: %s" % (pid, identity), flush=True)
             remote = frida.get_device_manager().add_remote_device("127.0.0.1:%d" % self.frida_port)
+            self._settle_before_attach()
             try:
                 self._attach_and_load(remote, pid)
             except Exception:
@@ -867,17 +876,27 @@ class FridaBridge:
             raise StateError("Play Store is using a different account than the one selected.")
         ultra0.ensure_frida_server()
         ultra0.ensure_module_apk(self.billing_module_source, self.billing_module)
-        pid = ultra0.launch_app()
+        pid = ultra0.launch_app(restart=not self.reuse_running_app)
         if not pid:
             print("EPLUS_ISSUE:app_not_started", flush=True)
             raise StateError("Google One did not start.")
         target = ultra0.get_target_frida_device(pid, self.expected_device)
+        self._settle_before_attach()
         try:
             self._attach_and_load(target, pid)
         except Exception:
             self.__exit__(None, None, None)
             raise
         return self
+
+    def _settle_before_attach(self):
+        """Wait after the PID is verified and before the first attach,
+        so a slow phone's Google One finishes loading its UI and JVM.
+        Only the dashboard scan path sets a non-zero settle time."""
+        if self.attach_settle_s:
+            print("Waiting %ds for Google One to finish loading before attaching."
+                  % self.attach_settle_s, flush=True)
+            time.sleep(self.attach_settle_s)
 
     def _load_script(self, *, catalog_only=False):
         import ultra0

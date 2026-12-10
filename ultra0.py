@@ -921,11 +921,28 @@ def current_play_account(*, restart: bool = False) -> str:
     return next(iter(emails))
 
 
-def launch_app() -> int:
-    """Start Google One and wait for a real PID; report launch failures clearly."""
+def launch_app(restart: bool = True) -> int:
+    """Start Google One and wait for a real PID; report launch failures clearly.
+
+    With ``restart=False`` (the dashboard scan path), an already
+    running Google One is reused as-is: no ``am force-stop`` and no
+    relaunch, so its warm JVM — classes and the billing dex already
+    loaded — is kept. A cold restart on a slow phone makes the Frida
+    agent sync time out while the Java bridge is still initializing,
+    and no amount of attach retrying fixes that, because every retry
+    re-sends the same big script to the same cold runtime. The
+    default (``restart=True``) keeps the old force-stop-and-relaunch
+    behaviour for every other caller.
+    """
     if not any(line.startswith("package:") for line in sh("shell", f"pm path {PKG}", timeout=15).splitlines()):
         warn(f"Google One is not installed or enabled ({PKG}). Install/open it from Play Store.")
         return 0
+    if not restart:
+        pid = sh("shell", f"pidof {PKG}").strip()
+        if pid.isascii() and pid.isdecimal() and int(pid) > 0:
+            note(f"Google One is already running (PID {pid}); reusing it without restart.")
+            return int(pid)
+        note("Google One is not running; starting it.")
     step("Restarting Google One before querying offers")
     sh("shell", f"am force-stop {PKG}", check=True)
     try:

@@ -46,6 +46,23 @@ DEFAULT_BILLING_MODULE_SOURCE = str(
 PLAY_ACCOUNT = re.compile(r"[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}")
 ADB_SERIAL = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:/-]{0,89}")
 
+# Frida agent-sync retries. Frida 17.31.0 has NO knob to raise the
+# agent-sync timeout: SessionOptions (used by Device.attach) has no
+# timeout field, and Script.load() takes none — verified against the
+# installed frida 17.31.0 package. The sync window is hardcoded inside
+# frida-core, so a slow phone makes attach/load raise
+# frida.ProcessNotRespondingError ("unexpectedly timed out trying to
+# sync up with agent") even though the app itself is fine. The fix is
+# to retry the whole attach+load: the first attempt warms the agent
+# up (injection + GumJS init + the vendored Java bridge parse), so a
+# retry usually syncs well within the window. Three attempts with a
+# 5s pause give the hook step up to ~30s of budget instead of failing
+# on the first slow sync, and the script never exits on a single slow
+# answer — it only fails closed with a clear message after the last
+# attempt.
+AGENT_SYNC_ATTEMPTS = 3
+AGENT_SYNC_RETRY_DELAY_S = 5
+
 
 class OfferSelectionError(ValueError):
     """No offer meets the requirements for this stage."""
@@ -756,8 +773,7 @@ class FridaBridge:
             device.ensure_frida_server(self.frida_port)
             ensure_billing_module(device, self.billing_module, self.billing_module_source)
             remote = frida.get_device_manager().add_remote_device("127.0.0.1:%d" % self.frida_port)
-            self.session = remote.attach(pid)
-            self._load_script()
+            self._attach_and_load(remote, pid)
             return self
         device.ADB = device.find_adb()
         device.pick_device()
@@ -773,8 +789,7 @@ class FridaBridge:
             ensure_billing_module(device, self.billing_module, self.billing_module_source)
             device.sh("forward", "tcp:%d" % self.frida_port, "tcp:%d" % self.frida_port)
             remote = frida.get_device_manager().add_remote_device("127.0.0.1:%d" % self.frida_port)
-            self.session = remote.attach(pid)
-            self._load_script()
+            self._attach_and_load(remote, pid)
             return self
         except Exception:
             device.stop_frida_server()
@@ -822,9 +837,8 @@ class FridaBridge:
             identity = ultra0.verify_adb_target_pid(pid, LOCAL_SERIAL)
             print("Verified Google One PID %d via local transport: %s" % (pid, identity), flush=True)
             remote = frida.get_device_manager().add_remote_device("127.0.0.1:%d" % self.frida_port)
-            self.session = remote.attach(pid)
             try:
-                self._load_script()
+                self._attach_and_load(remote, pid)
             except Exception:
                 self.__exit__(None, None, None)
                 raise
@@ -858,9 +872,8 @@ class FridaBridge:
             print("EPLUS_ISSUE:app_not_started", flush=True)
             raise StateError("Google One did not start.")
         target = ultra0.get_target_frida_device(pid, self.expected_device)
-        self.session = target.attach(pid)
         try:
-            self._load_script()
+            self._attach_and_load(target, pid)
         except Exception:
             self.__exit__(None, None, None)
             raise
@@ -878,13 +891,62 @@ class FridaBridge:
         self.script.load()
         self._wait("ready")
 
+    def _attach_and_load(self, device, pid, *, catalog_only=False):
+        """Attach to ``pid`` and load the hook script, retrying the
+        Frida agent sync on slow devices (see AGENT_SYNC_ATTEMPTS).
+
+        Only ``frida.ProcessNotRespondingError`` is retried: that is
+        the slow-agent sync failure. Any other error — a dead PID, a
+        deterministic boot error from the script (e.g. a missing
+        billing module), or the ``ready`` wait timing out — fails
+        immediately, so a real problem is never hidden behind retries.
+        When frida cannot be imported at all (offline test doubles),
+        the retry is simply disabled and attach/load behave as before.
+        """
+        try:
+            import frida
+            not_responding = frida.ProcessNotRespondingError
+        except (ImportError, AttributeError):
+            not_responding = ()
+        last_error = None
+        for attempt in range(1, AGENT_SYNC_ATTEMPTS + 1):
+            try:
+                self.session = device.attach(pid)
+                self._load_script(catalog_only=catalog_only)
+                return
+            except not_responding as exc:
+                last_error = exc
+                # Detach the half-open session so the retry starts
+                # clean; the agent already injected into the target
+                # stays resident and usually answers the retry well
+                # within the sync window.
+                if self.session is not None:
+                    try:
+                        self.session.detach()
+                    except Exception:
+                        pass
+                    self.session = None
+                self.script = None
+                if attempt < AGENT_SYNC_ATTEMPTS:
+                    print("Frida agent did not answer in time (attempt "
+                          "%d/%d) — Google One is slow to answer; retrying "
+                          "in %ds. Open Google One in the foreground if "
+                          "this keeps happening."
+                          % (attempt, AGENT_SYNC_ATTEMPTS,
+                             AGENT_SYNC_RETRY_DELAY_S), flush=True)
+                    time.sleep(AGENT_SYNC_RETRY_DELAY_S)
+        raise StateError(
+            "Frida agent did not respond after %d attempts — Google One "
+            "is too slow to answer on this phone. Try again with Google "
+            "One open in the foreground." % AGENT_SYNC_ATTEMPTS
+        ) from last_error
+
     @classmethod
     def read_catalog(cls, target, pid, billing_module, *, report=None):
         """Query Plan A on an already validated device without changing its Frida service."""
         bridge = cls(billing_module=billing_module)
-        bridge.session = target.attach(pid)
         try:
-            bridge._load_script(catalog_only=True)
+            bridge._attach_and_load(target, pid, catalog_only=True)
             products = products_for_query(STAGE_INSPECT)
             fields = ("product", "id", "base_plan", "period", "micros", "currency")
             rows = bridge.query(products)

@@ -140,12 +140,14 @@ def _open_bridge(serial: str, account: str):
     import multiline_ultra as engine
 
     # Warm-reuse: the user keeps Google One open in the foreground, so
-    # reuse it instead of force-stopping it, and wait 15s after the PID
+    # reuse it instead of force-stopping it, and wait 30s after the PID
     # is verified before the first attach, so the slow cloud phone
-    # finishes loading the app's UI and JVM. The 3-attempt agent-sync
-    # retry stays in place behind this.
+    # finishes loading the app's UI and JVM. 15s was not enough: a
+    # cold-started Google One still did not answer after 15s plus all
+    # 3 agent-sync retries. The 3-attempt agent-sync retry stays in
+    # place behind this.
     return engine.FridaBridge(expected_account=account, expected_device=serial,
-                              reuse_running_app=True, attach_settle_s=15)
+                              reuse_running_app=True, attach_settle_s=30)
 
 
 def _close_blocking_apps(serial: str) -> None:

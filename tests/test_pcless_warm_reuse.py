@@ -3,8 +3,10 @@
 The 3-attempt agent-sync retry (commit 6b37f032) did not help: every
 run force-stopped Google One first, so the JVM was cold and every
 retry re-sent the same big script to the same cold runtime. The scan
-path now reuses an already running Google One and waits 15s after
-the PID is verified before the first attach.
+path now reuses an already running Google One and waits 30s after
+the PID is verified before the first attach. (15s was raised to 30s
+after a cold-started Google One still did not answer after 15s
+plus all 3 agent-sync retries.)
 """
 import sys
 import types
@@ -123,16 +125,16 @@ class WarmReuseBridgeTests(unittest.TestCase):
             result = bridge._open_verified_device()
         return result, launch
 
-    def test_scan_reuses_running_app_and_settles_15s_before_attach(self):
+    def test_scan_reuses_running_app_and_settles_30s_before_attach(self):
         order = []
         bridge = FridaBridge(expected_account="a@b.com", expected_device="local",
-                             reuse_running_app=True, attach_settle_s=15)
+                             reuse_running_app=True, attach_settle_s=30)
         result, launch = self._open_verified(bridge, order)
         self.assertIs(result, bridge)
         launch.assert_called_once_with(restart=False)
-        # The 15s settle happens after PID verification and BEFORE the
+        # The 30s settle happens after PID verification and BEFORE the
         # first attach; the attach then succeeds on the first try.
-        self.assertEqual(order, [("sleep", 15), ("attach", 123)])
+        self.assertEqual(order, [("sleep", 30), ("attach", 123)])
         self.assertIsNotNone(bridge.session)
         self.assertIsNotNone(bridge.script)
 
@@ -155,7 +157,7 @@ class OpenBridgeTests(unittest.TestCase):
             pro_trial_stack._open_bridge("local", "a@b.com")
         bridge_cls.assert_called_once_with(
             expected_account="a@b.com", expected_device="local",
-            reuse_running_app=True, attach_settle_s=15)
+            reuse_running_app=True, attach_settle_s=30)
 
 
 if __name__ == "__main__":
